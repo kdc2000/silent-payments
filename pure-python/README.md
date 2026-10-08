@@ -233,7 +233,9 @@ wrapper list.
 python -m pytest tests/ -q
 ```
 
-The suite needs no node; chain access is mocked. It covers:
+The suite needs no node; chain access is mocked. The simulator tests under
+`tests/sim` are collected only where chia-blockchain is installed (see
+Simulator tests). Without them it covers:
 
 - the CHIP's Test Vectors 1–8 with their intermediate values
   (`tests/test_vectors.py`). Vectors 1–7 treat the recipient keys as given
@@ -253,6 +255,60 @@ The suite needs no node; chain access is mocked. It covers:
   CATs from one group (`tests/test_send_cats.py`), and the settlement
   payment encoding, DeriveSettlementOutputs and a trade
   (`tests/test_offers_unit.py`).
+
+## Simulator tests
+
+`tests/sim/` runs this implementation on chia-blockchain's in-process
+simulator (`SpendSim`), which applies the real mempool and block validation.
+So a transaction it accepts has valid CLVM, signatures, CAT accounting and
+lineage, announcements and settlement. The tests cover:
+
+| Test | Shows |
+|---|---|
+| `test_layers.py` | The `cat_v2` and revocation layers equal chia-blockchain's `construct_cat_puzzle` and `create_revocation_layer`; `eligible_spend` on the holder's and the issuer's paths. |
+| `test_mixed_send.py` | An XCH coin and a CAT coin in one group pay XCH and the CAT to one address; the recipient finds and spends both. Also a CAT-only group, and two assets, two recipients and a labeled address in one transaction. |
+| `test_revocable.py` | A revocable CAT: its key is found in the solution, and the output keeps the revocation layer. |
+| `test_non_eligible.py` | A cycle that passes through a coin that is not eligible binds nothing. |
+| `test_checks.py` | The simulator rejects a missing signature and a settlement payment that is not the one asserted. An XCH-only transaction gives the same groups, tweak points and detections as a scanner without the Extension to CATs (`tests/sim/compat.py`). |
+| `test_offers.py` | XCH-for-CAT offers with the maker silent, the taker silent, or both: each silent party finds and spends its proceeds and change. From the block's tweak list and wrapper list alone both parties find the same coins; without the wrapper list the CAT coin is missed. |
+| `test_testnet_demo.py` | The testnet demo's whole sequence (split, mint, three offers, scan, report, sweep) on the simulator. |
+
+They need a Python environment with chia-blockchain installed. In an
+environment without it, nothing under `tests/sim` is collected
+(`python -m pytest tests/sim` exits with status 5, no tests ran). Run them
+from `pure-python/`:
+
+```bash
+CHIA_ROOT=$(mktemp -d) <python with chia-blockchain> -m pytest tests/sim
+```
+
+The simulator runs inside the test process: it opens no network port and
+reads no node database. `CHIA_ROOT` points at a fresh temporary directory so
+that nothing can touch `~/.chia`.
+
+## Testnet demo
+
+`tests/sim/testnet/demo.py` runs three XCH-for-CAT offers on testnet11
+between two test wallets, t1 and t2: the maker paid silently, the taker paid
+silently, and both. It mints its own test CAT first, and both sides of each
+offer are built by this code; no wallet application takes part.
+
+```bash
+python -m tests.sim.testnet.demo --wallets <dir> status
+```
+
+Run it from `pure-python/` with the `coinset` CLI on `PATH`. `--wallets`
+names a directory that holds the mnemonic files `t1_wallet` and `t2_wallet`;
+they are read from there and never copied. The steps that set a fee from the
+transaction's cost need chia-blockchain in the interpreter.
+
+Every step that sends a transaction is a dry run unless `--broadcast` is
+given: it builds the transaction, checks it locally and prints a summary.
+Every `--broadcast` sends a real testnet11 transaction. Progress is kept in
+`tests/sim/testnet/runs/` (coin IDs and heights only, never a key; not
+tracked by git). The module docstring lists the steps, and
+`tests/sim/test_testnet_demo.py` rehearses the whole sequence on the
+simulator.
 
 ## Test vector generator
 
