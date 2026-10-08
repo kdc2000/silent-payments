@@ -13,8 +13,9 @@ drift apart; it is skipped when that directory is not present.
 
 What is checked, every value against the JSON:
 
-* every payment vector: the inputs' synthetic keys, the key sum, coin_id_L, the
-  input hash, the tweak point, every output's one-time puzzle hash (sender side),
+* every XCH payment vector (Test Vectors 1-4, 6 and 7, ``XCH_PAYMENT_NAMES``):
+  the inputs' synthetic keys, the key sum, coin_id_L, the input hash, the tweak
+  point, every output's one-time puzzle hash (sender side),
   and — scanning the vector's tweak point with the recipient's scan secret key and
   spend PUBLIC key — every output's k, label, combined spend tweak, one-time
   secret/public key and puzzle hash (recipient side);
@@ -25,6 +26,12 @@ What is checked, every value against the JSON:
 * required behaviours: scanning without the spend secret key and spending with
   it, the change label detected with no label registered, two coins that share a
   one-time puzzle hash both reported, a zero key sum raising.
+
+The payment vectors of the Extension to CATs (``NEW_PAYMENT_NAMES``, from
+``vector_9_cat_payment`` on: CAT payments and payments through settlement coins)
+are known entries of the file, checked by ``test_vectors_file_shape``; they are
+reproduced through the SDK once the SDK's Python API supports them. The pure-Python
+reference recomputes every value of them.
 
 NOT observable through the SDK's Python API, so not asserted on their own: an
 output's ``shared_secret`` and bare ``t_k`` (the API exposes neither). ``t_k`` is
@@ -52,7 +59,21 @@ PURE_PYTHON_VECTORS = (
 )
 
 VECTORS = json.loads(VECTORS_PATH.read_text())
-PAYMENTS = VECTORS["payments"]
+
+# The XCH payment vectors, in file order, and the entries added after them.
+XCH_PAYMENT_NAMES = [
+    "vector_1_single_output",
+    "vector_2_two_recipients",
+    "vector_3_labeled",
+    "vector_4_multi_input",
+    "vector_6_two_outputs_one_recipient",
+    "vector_7_change_label",
+]
+NEW_PAYMENT_NAMES = ["vector_9_cat_payment"]
+
+# Vectors 9 to 13 (CATs, settlement coins) are reproduced through the SDK
+# once the SDK's Python API supports them; until then this module checks the six XCH payment vectors.
+PAYMENTS = [p for p in VECTORS["payments"] if p["name"] in XCH_PAYMENT_NAMES]
 
 # The order r of the BLS12-381 G1 group (CHIP-0057 "Definitions").
 GROUP_ORDER = 0x73EDA753299D7D483339D80809A1D80553BDA402FFFE5BFEFFFFFFFF00000001
@@ -138,14 +159,8 @@ def test_vectors_file_shape():
     """The file is the CHIP-0057 v0 vector set this module knows how to read."""
     assert VECTORS["chip"] == "CHIP-0057"
     assert VECTORS["address_version"] == shared.SP_ADDRESS_VERSION == 0
-    assert [p["name"] for p in PAYMENTS] == [
-        "vector_1_single_output",
-        "vector_2_two_recipients",
-        "vector_3_labeled",
-        "vector_4_multi_input",
-        "vector_6_two_outputs_one_recipient",
-        "vector_7_change_label",
-    ]
+    assert [p["name"] for p in VECTORS["payments"]] == XCH_PAYMENT_NAMES + NEW_PAYMENT_NAMES
+    assert [p["name"] for p in PAYMENTS] == XCH_PAYMENT_NAMES
     assert len(VECTORS["labels"]) == 2
     assert len(VECTORS["addresses"]) == 4
     assert len(VECTORS["address_cases"]) == 16
