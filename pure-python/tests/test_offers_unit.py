@@ -106,11 +106,18 @@ def test_settlement_puzzle_hash_and_assertion():
     assert payment_assertion(b"\x01" * 32) == [63, b"\x01" * 32]
 
 
-def test_offer_nonce_is_the_tree_hash_of_the_sorted_coin_ids():
+def test_offer_nonce_is_chia_blockchains_nonce_over_the_sorted_coins():
+    """Offer.notarize_payments: tree_hash([(parent, puzzle_hash, amount) ...])
+    over the coins sorted by coin ID, written out with chia_rs (the simulator
+    suite compares with chia-blockchain itself)."""
     from offers import offer_nonce
 
-    ids = [b"\x03" * 32, b"\x01" * 32, b"\x02" * 32]
-    assert offer_nonce(ids) == bytes(sexp(sorted(ids)).get_tree_hash())
+    coins = [Coin(bytes([i]) * 32, bytes([0x40 + i]) * 32, amount) for i, amount in ((3, 1), (1, 128), (2, 2**40))]
+    ordered = sorted(coins, key=lambda c: c.name())
+    expected = Program.to([[c.parent_coin_info, c.puzzle_hash, c.amount] for c in ordered]).get_tree_hash()
+    assert offer_nonce(coins) == bytes(expected)
+    assert offer_nonce(list(reversed(coins))) == bytes(expected)
+    assert offer_nonce(coins) != bytes(Program.to(sorted(bytes(c.name()) for c in coins)).get_tree_hash())
 
 
 # =====================================================================
@@ -347,7 +354,7 @@ def test_trade_announcements_are_the_ones_the_settlement_coins_make():
     for receiver, giver in ((maker, taker), (taker, maker)):
         asserted = _first_coin_assertion(bundle, receiver)
         assert asserted in _settlement_announcements(bundle, settlement_puzzle_hash(giver.wrapper))
-        nonce = offer_nonce([c.coin_id for c in receiver.coins])
+        nonce = offer_nonce([c.coin for c in receiver.coins])
         payment = encoded_payment(receiver.proceeds_puzzle_hash, giver.gives, giver.wrapper)
         assert asserted == settlement_announcement(giver.wrapper, nonce, [payment])
 
@@ -362,7 +369,7 @@ def test_maker_derives_the_trade_with_derive_settlement_outputs_and_finds_its_pa
     sks, ids = [c.synthetic_sk for c in maker.coins], [c.coin_id for c in maker.coins]
     settlement_outputs, assertions, (change,) = derive_settlement_outputs(
         sks, ids, [None, None], [(SCAN_PK, SPEND_PK, W, True), (*OWN_CHANGE, None, False)],
-        [300, 500], [], offer_nonce(ids),
+        [300, 500], [], offer_nonce([c.coin for c in maker.coins]),
     )
     assert settlement_outputs == [created["maker_proceeds"].puzzle_hash]
     assert assertions == [[63, _first_coin_assertion(bundle, maker)]]

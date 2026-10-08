@@ -30,11 +30,29 @@ def test_simulator_rejects_a_missing_signature():
     run(body)
 
 
+def test_offer_nonce_is_chia_blockchains():
+    """offers.offer_nonce gives the nonce chia-blockchain's Offer.notarize_payments
+    puts in a notarized payment, for the same coins in any order."""
+    from chia_rs.sized_bytes import bytes32
+    from chia_rs.sized_ints import uint64
+    from chia.wallet.conditions import CreateCoin
+    from chia.wallet.trading.offer import Offer
+
+    coins = [
+        Coin(bytes([i]) * 32, bytes([0x40 + i]) * 32, amount)
+        for i, amount in ((3, 1), (1, 128), (2, 2**40), (4, 0xFFFF))
+    ]
+    request = {None: [CreateCoin(bytes32(SENDER_PH), uint64(100))]}
+    (notarized,) = Offer.notarize_payments(request, coins)[None]
+    assert offer_nonce(coins) == bytes(notarized.nonce)
+    assert offer_nonce(list(reversed(coins))) == bytes(notarized.nonce)
+
+
 def test_simulator_rejects_a_payment_that_is_not_the_one_asserted():
     """A party's coin asserts the notarized payment; a settlement spend that pays something else fails."""
     async def body(chain: Chain):
         xch = (await chain.fund(SENDER))[0]
-        nonce = offer_nonce([xch.coin_id])
+        nonce = offer_nonce([xch.coin])
         wanted_payment = encoded_payment(SENDER_PH, 100, None)  # (p, 100, ())
         wanted = notarized_payment(nonce, [wanted_payment])
         short = notarized_payment(nonce, [encoded_payment(SENDER_PH, 99, None)])

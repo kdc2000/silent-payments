@@ -15,7 +15,8 @@ which the payment is made. The counterparty needs no silent payment support.
   SHA256(wrap(W, SETTLEMENT_PAYMENTS_HASH) || tree_hash(notarized)).
 - derive_settlement_outputs: the procedure DeriveSettlementOutputs.
 - offer_nonce, settle_xch, settle_cat, Party and build_trade: a complete
-  two-party trade, built offline, as the offers documentation defines it.
+  two-party trade, built offline, with the nonce chia-blockchain's wallet
+  uses (Offer.notarize_payments).
 
 Dependency direction: shared <- layers <- send_payment <- offers.
 """
@@ -27,7 +28,7 @@ from dataclasses import dataclass, field
 
 from chia_rs import Coin, CoinSpend, G2Element, Program, SpendBundle
 
-from layers import SETTLEMENT_MOD, SETTLEMENT_PAYMENTS_HASH, Wrapper, atom_hash, pair_hash, sexp, wrap_puzzle_hash
+from layers import SETTLEMENT_MOD, SETTLEMENT_PAYMENTS_HASH, Wrapper, sexp, wrap_puzzle_hash
 from send_payment import (
     CREATE_COIN,
     RESERVE_FEE,
@@ -43,12 +44,17 @@ from shared import derive_silent_payment_outputs, own_change_recipient
 ASSERT_PUZZLE_ANNOUNCEMENT = 63
 
 
-def offer_nonce(coin_ids: list[bytes]) -> bytes:
-    """The nonce of an offer: the tree hash of the sorted list of the offered coins' IDs."""
-    tree = atom_hash(b"")
-    for coin_id in sorted(coin_ids, reverse=True):
-        tree = pair_hash(atom_hash(coin_id), tree)
-    return tree
+def offer_nonce(coins: list[Coin]) -> bytes:
+    """The nonce of a party's requested payments, as chia-blockchain's wallet makes it.
+
+    Offer.notarize_payments: the tree hash of the list of the party's coins
+    as (parent_coin_info, puzzle_hash, amount), sorted by coin ID. The
+    settlement puzzle accepts any nonce; this one gives the same notarized
+    payment, and so the same announcement, as an offer made by the Chia
+    reference wallet from the same coins.
+    """
+    ordered = sorted(coins, key=lambda c: bytes(c.name()))
+    return bytes(sexp([[bytes(c.parent_coin_info), bytes(c.puzzle_hash), c.amount] for c in ordered]).get_tree_hash())
 
 
 # --- The payment, its notarized form and its announcement ---
@@ -280,7 +286,7 @@ def build_trade(maker: Party, taker: Party, agg_sig_data: bytes) -> tuple[SpendB
     taker_change; a change coin is None when there is no remainder).
     """
     def requested(receiver: Party, giver: Party) -> tuple[bytes, list]:
-        nonce = offer_nonce([c.coin_id for c in receiver.coins])
+        nonce = offer_nonce([c.coin for c in receiver.coins])
         return nonce, encoded_payment(receiver.proceeds_puzzle_hash, giver.gives, giver.wrapper)
 
     wants = {"maker": requested(maker, taker), "taker": requested(taker, maker)}
