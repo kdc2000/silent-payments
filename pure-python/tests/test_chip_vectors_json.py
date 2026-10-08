@@ -98,6 +98,16 @@ from tests.common import output_coin
 
 VECTORS_PATH = os.path.join(os.path.dirname(__file__), "data", "chip-0057-test_vectors.json")
 
+# sha256 of the vectors file, the same in every copy (the CHIPs repository, this
+# implementation and the SDK). It is checked on the file's bytes before they are
+# parsed, so an edited or substituted copy fails every test.
+VECTORS_SHA256 = "c4fc3a776dd1805c0e2ea5bef486d17c68e8742e067131968eb0794bc0f85fb8"
+
+with open(VECTORS_PATH, "rb") as _f:
+    _VECTORS_DIGEST = hashlib.sha256(_f.read()).hexdigest()
+assert _VECTORS_DIGEST == VECTORS_SHA256, (
+    f"{VECTORS_PATH} has sha256 {_VECTORS_DIGEST}, not the pinned {VECTORS_SHA256}"
+)
 with open(VECTORS_PATH) as _f:
     VECTORS_TEXT = _f.read()
 VECTORS = json.loads(VECTORS_TEXT)
