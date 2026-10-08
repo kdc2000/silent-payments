@@ -16,6 +16,13 @@ Usage:
 The block-level logic (spend groups, tweak points, ScanBlock) is in pure
 functions that take coin spends and coins, so it can be used and tested
 without a node.
+
+CATs and revocable CATs take part as the CHIP's Extension to CATs requires:
+their holders' spends are eligible spends (layers.eligible_spend), one
+ASSERT_CONCURRENT_SPEND cycle over XCH and CAT coins is one spend group, and
+every group is checked against all additions of the block, bare and under
+every wrapper of the block's wrapper list (groups.block_wrappers). A
+detection reports the wrapper its coin matched under.
 """
 
 import sys
@@ -25,8 +32,10 @@ import argparse
 from typing import Callable
 
 from chia_rs import Coin, CoinSpend, G1Element, PrivateKey, Program
+from groups import SpendGroup, block_wrappers
+from layers import Eligible, Wrapper, eligible_spend
 from shared import (
-    extract_synthetic_pk,
+    parse_g1_point,
     scan_for_silent_payment,
     scan_tweak_point,
     compute_tweak_point,
@@ -121,26 +130,36 @@ def tarjan_scc(graph: dict[bytes, list[bytes]]) -> list[list[bytes]]:
 
 # --- Spend groups ("Inputs for Shared Secret Derivation") ---
 
-def find_eligible_spends(coin_spends: list[CoinSpend]) -> list[tuple[CoinSpend, G1Element]]:
-    """The block's eligible spends, each paired with its synthetic public key.
-
-    An eligible spend is a coin spend whose puzzle reveal is the standard
-    puzzle. The kind of coin does not matter (a spent farming reward coin
-    held in the standard puzzle is eligible). Every other spend is ignored
-    from here on: it contributes no key, no coin ID and no edge.
-    """
+def _eligible_entries(coin_spends: list[CoinSpend]) -> list[Eligible]:
+    """The block's eligible spends as layers.Eligible (spend, key A, wrapper W),
+    de-duplicated by coin ID, in block order."""
     eligible = []
     seen: set[bytes] = set()
     for coin_spend in coin_spends:
         coin_id = bytes(coin_spend.coin.name())
         if coin_id in seen:
             continue
-        pk = extract_synthetic_pk(coin_spend.puzzle_reveal)
-        if pk is None:
+        result = eligible_spend(coin_spend)
+        if result is None:
             continue
+        pk, wrapper = result
         seen.add(coin_id)
-        eligible.append((coin_spend, pk))
+        eligible.append(Eligible(coin_spend, pk, wrapper))
     return eligible
+
+
+def find_eligible_spends(coin_spends: list[CoinSpend]) -> list[tuple[CoinSpend, G1Element]]:
+    """The block's eligible spends, each paired with its key A.
+
+    An eligible spend is a coin spend for which layers.eligible_spend returns
+    a key ("Eligible CAT Spends"): its puzzle is the standard puzzle, either
+    bare, inside cat_v2, or inside cat_v2 and the CHIP-0038 revocation layer
+    spent on the holder's path. The key is the synthetic public key of that
+    standard puzzle. The kind of coin does not matter (a spent farming reward
+    coin held in the standard puzzle is eligible). Every other spend is
+    ignored from here on: it contributes no key, no coin ID and no edge.
+    """
+    return [(entry.coin_spend, entry.pk) for entry in _eligible_entries(coin_spends)]
 
 
 def asserted_concurrent_spends(coin_spend: CoinSpend) -> list[bytes]:
@@ -218,6 +237,20 @@ def form_spend_groups(coin_spends: list[CoinSpend]) -> list[list[tuple[CoinSpend
     return groups
 
 
+def spend_groups(coin_spends: list[CoinSpend]) -> list[SpendGroup]:
+    """The groups of form_spend_groups, in the same order, as groups.SpendGroup.
+
+    Each member is a layers.Eligible carrying the wrapper eligible_spend
+    gave it ("Spend Groups across Assets"). This is a view of
+    form_spend_groups, not a second grouping.
+    """
+    by_coin_id = {entry.coin_id: entry for entry in _eligible_entries(coin_spends)}
+    return [
+        SpendGroup(tuple(by_coin_id[bytes(coin_spend.coin.name())] for coin_spend, _ in group))
+        for group in form_spend_groups(coin_spends)
+    ]
+
+
 def block_tweak_points(coin_spends: list[CoinSpend]) -> list[G1Element]:
     """The tweak points of a block ("Tweak Points").
 
@@ -243,44 +276,46 @@ def scan_block(
     labels: dict[bytes, int] | None = None,
     output_filter: Callable[[Coin], bool] | None = None,
 ) -> list[dict]:
-    """Procedure ScanBlock ("Scanning a Block").
+    """Procedure ScanBlock ("Scanning a Block"), with the changes of
+    Changes to the Procedures (Extension to CATs).
 
     Args:
         scan_sk: Recipient's scan secret key.
         spend_pk: Recipient's spend public key.
         coin_spends: All coin spends in the block.
-        additions: All new coins in the block.
+        additions: All new coins in the block that were created by a coin
+            spend. Reward coins, which have no parent spend, must be left out
+            by the caller (fetch_block does).
         labels: Optional dict mapping bytes(label_pk) -> m (the change label
             m = 0 is always checked).
         output_filter: Optional wallet policy, see scan_for_silent_payment.
 
-    Each spend group is checked against the additions created by coins of
-    that group, so reward coins (which have no parent spend) are never
-    matched.
+    The spend groups form over the eligible spends of every asset
+    (form_spend_groups), and the block's wrapper list is computed from the
+    coin spends (groups.block_wrappers). Every group is checked against all
+    of `additions`, bare and under every wrapper of that list. Output
+    Matching Scope: "A scanner MUST check each spend group against all
+    additions of the block that were created by a coin spend, not only
+    against the children of the group's own coins". A payment to a party to
+    an offer is created by a settlement coin, which is not in the party's
+    group.
 
-    Returns the detections of scan_for_silent_payment, each with one more
-    key, group_coin_ids: the coin IDs of the spend group that paid it. A
-    coin is reported once.
+    Returns the detections of scan_for_silent_payment (each with its
+    "wrapper"), each with one more key, group_coin_ids: the coin IDs of the
+    spend group that paid it. A coin is reported once.
     """
     if labels is None or 0 not in labels.values():
         labels = {**build_label_map(scan_sk), **(labels or {})}
 
-    additions_by_parent: dict[bytes, list[Coin]] = {}
-    for coin in additions:
-        additions_by_parent.setdefault(bytes(coin.parent_coin_info), []).append(coin)
+    wrappers = block_wrappers(coin_spends)
 
     detected = []
     detected_coin_ids: set[bytes] = set()
     for group in form_spend_groups(coin_spends):
         coin_ids = [bytes(coin_spend.coin.name()) for coin_spend, _ in group]
         pk_sum = aggregate_sender_pks([pk for _, pk in group])  # one term per coin
-        outputs = [
-            coin for coin_id in coin_ids for coin in additions_by_parent.get(coin_id, [])
-        ]
-        if not outputs:
-            continue
         results = scan_for_silent_payment(
-            scan_sk, spend_pk, pk_sum, coin_ids, outputs,
+            scan_sk, spend_pk, pk_sum, coin_ids, additions, wrappers,
             labels=labels, output_filter=output_filter,
         )
         for d in results:
@@ -296,20 +331,28 @@ def scan_block_tweak_points(
     spend_pk: G1Element,
     tweak_points: list[bytes],
     additions: list[Coin],
+    wrappers: list[Wrapper] = (),
     labels: dict[bytes, int] | None = None,
     output_filter: Callable[[Coin], bool] | None = None,
 ) -> list[dict]:
-    """Scan a block from tweak points supplied by another party ("Tweak Points").
+    """Scan a block from tweak points supplied by another party ("Tweak Points"),
+    with the changes of Changes to the Procedures (Extension to CATs).
 
     Args:
         tweak_points: The block's tweak points, 48 bytes each.
         additions: All additions of the block that were created by a coin
             spend. Reward coins must be left out by the caller.
+        wrappers: The block's wrapper list ("Wrapper List of a Block"),
+            which tweak points do not carry; it comes with them from the same
+            party. Every candidate is tested bare and under every wrapper.
 
     Every tweak point is validated before it is multiplied by the scan
-    secret key (ValueError if one is not a valid, non-identity element of
-    the prime-order subgroup), and is checked against all of `additions`,
-    because a tweak point carries no parent information.
+    secret key (shared.parse_g1_point), and one that is not a valid,
+    non-identity element of the prime-order subgroup is skipped: the CHIP's
+    scanner "MUST skip any tweak point that fails this check", so one bad
+    point cannot hide the block's other payments. Each point is checked
+    against all of `additions`, because a tweak point carries no parent
+    information.
     """
     if labels is None or 0 not in labels.values():
         labels = {**build_label_map(scan_sk), **(labels or {})}
@@ -317,8 +360,12 @@ def scan_block_tweak_points(
     detected = []
     detected_coin_ids: set[bytes] = set()
     for tweak_point in tweak_points:
+        try:
+            parse_g1_point(bytes(tweak_point), "tweak point")
+        except ValueError:
+            continue  # skipped before any multiplication
         results = scan_tweak_point(
-            scan_sk, spend_pk, bytes(tweak_point), additions,
+            scan_sk, spend_pk, bytes(tweak_point), additions, wrappers,
             labels=labels, output_filter=output_filter,
         )
         for d in results:
@@ -402,6 +449,14 @@ def fetch_block(height: int) -> tuple[list[CoinSpend], list[Coin]]:
     return coin_spends, additions
 
 
+def wrapper_json(wrapper: Wrapper | None) -> dict | None:
+    """A detection's wrapper as JSON: None for XCH, else asset ID and hidden puzzle hash in hex."""
+    if wrapper is None:
+        return None
+    hidden = wrapper.hidden_puzzle_hash
+    return {"asset_id": wrapper.asset_id.hex(), "hidden_puzzle_hash": None if hidden is None else hidden.hex()}
+
+
 def process_block(
     height: int,
     scan_sk: PrivateKey,
@@ -416,7 +471,9 @@ def process_block(
     outputs that follow it.
 
     Returns one dict per detected coin with keys coin_id, parent_coin_info,
-    puzzle_hash, spend_tweak (hex), amount, block_height, k and label.
+    puzzle_hash (the bare one-time puzzle hash), spend_tweak (hex), amount,
+    block_height, k, label, inputs and wrapper: None for an XCH coin, else
+    {"asset_id": hex, "hidden_puzzle_hash": hex or None}.
     """
     coin_spends, additions = fetch_block(height)
     output_filter = (lambda coin: coin.amount >= min_amount) if min_amount > 0 else None
@@ -434,6 +491,7 @@ def process_block(
             "label": d["label"],
             "spend_tweak": f"{d['spend_tweak']:064x}",
             "inputs": len(d["group_coin_ids"]),
+            "wrapper": wrapper_json(d["wrapper"]),
         })
     return detected
 
