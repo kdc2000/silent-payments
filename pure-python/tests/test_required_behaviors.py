@@ -474,8 +474,11 @@ def test_non_eligible_spend_contributes_nothing():
 
 
 def test_wrapped_or_altered_standard_puzzle_is_not_eligible():
-    """Only the bare standard puzzle is eligible: no outer layer, no other
-    module, no extra curried argument, no invalid key."""
+    """shared.extract_synthetic_pk recognizes the bare standard puzzle only:
+    no outer layer, no other module, no extra curried argument, no invalid
+    key. CAT and revocable CAT spends are eligible through
+    layers.eligible_spend ("Eligible CAT Spends"; see tests/test_cats.py),
+    which calls this recognizer for the standard puzzle inside the layers."""
     synthetic_pk = calculate_synthetic_public_key(WALLET_SKS[0].get_g1())
     standard = puzzle_for_pk(WALLET_SKS[0].get_g1())
     assert extract_synthetic_pk(standard) == synthetic_pk
@@ -1014,18 +1017,28 @@ def test_scan_from_tweak_points_finds_the_same_payments():
 ], ids=["identity", "not_on_curve", "not_in_subgroup", "bad_encoding", "short", "long"])
 def test_supplied_tweak_point_is_validated_before_use(bad_point, monkeypatch):
     """A tweak point from another party is checked (valid, in the subgroup,
-    not the identity) BEFORE it is multiplied by the scan secret key."""
+    not the identity) BEFORE it is multiplied by the scan secret key.
+
+    A single point that fails is an error (scan_tweak_point raises). In a
+    block's list of tweak points it is skipped ("MUST skip any tweak point
+    that fails this check", Tweak Points), so one bad point cannot hide the
+    block's other payments."""
     spends, _ = _mixed_block()
     additions = created_coins(spends)
+    good = [bytes(t) for t in block_tweak_points(spends)]
+    multiply = shared.scalar_mult_g1
 
-    def no_multiplication(scalar, point):
-        raise AssertionError("an unvalidated point reached scalar multiplication")
+    def only_valid_points(scalar, point):
+        if bytes(point) not in good:
+            raise AssertionError("an unvalidated point reached scalar multiplication")
+        return multiply(scalar, point)
 
-    monkeypatch.setattr(shared, "scalar_mult_g1", no_multiplication)
+    monkeypatch.setattr(shared, "scalar_mult_g1", only_valid_points)
     with pytest.raises(ValueError):
         scan_tweak_point(SCAN_SK, SPEND_PK, bad_point, additions)
-    with pytest.raises(ValueError):
-        scan_block_tweak_points(SCAN_SK, SPEND_PK, [bad_point], additions)
+    assert scan_block_tweak_points(SCAN_SK, SPEND_PK, [bad_point], additions) == []
+    detected = scan_block_tweak_points(SCAN_SK, SPEND_PK, [bad_point, *good], additions)
+    assert sorted(d["coin"].amount for d in detected) == [111, 222, 333]
 
 
 # =====================================================================

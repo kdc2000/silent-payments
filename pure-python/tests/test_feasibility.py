@@ -3,8 +3,10 @@ CAT2/NFT1 silent payment feasibility tests.
 
 Validates that the sender's synthetic public key can be extracted from
 CAT2 and NFT1 puzzle structures by recursively uncurrying puzzle layers.
-Wrapped puzzles are outside version 0 of the protocol (see "Future Extensions");
-the standard-puzzle extractor in shared.py deliberately rejects them.
+CATs and revocable CATs held in the standard puzzle are eligible spends in
+version 0 through layers.eligible_spend ("Eligible CAT Spends"); NFTs and
+other wrapped puzzles remain outside version 0 (see "Future Extensions").
+shared.extract_synthetic_pk recognizes the bare standard puzzle only.
 """
 
 from chia_rs import G1Element, PrivateKey, Program
