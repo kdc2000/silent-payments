@@ -917,7 +917,10 @@ def test_scanner_needs_no_spend_secret_key_and_returns_no_secret_key():
     (d,) = scan_for_silent_payment(
         scan_sk, spend_pk, SYNTHETIC_SKS[0].get_g1(), coin_ids, [output_coin(output["puzzle_hash"])]
     )
-    assert set(d) == {"coin", "coin_id", "k", "label", "t_k", "spend_tweak", "puzzle_hash", "onetime_pk"}
+    assert set(d) == {
+        "coin", "coin_id", "k", "label", "t_k", "spend_tweak", "puzzle_hash", "onetime_pk", "wrapper",
+    }
+    assert d["wrapper"] is None
     assert not any(isinstance(v, PrivateKey) for v in d.values())
     assert derive_onetime_sk_full(SPEND_SK, d["spend_tweak"]).get_g1() == d["onetime_pk"]
 

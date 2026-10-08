@@ -2,10 +2,35 @@
 """
 Generate the CHIP-0057 machine-readable test vectors (test_vectors.json).
 
-Every value is computed by this directory's implementation (shared.py):
-the payments of the CHIP's Test Vectors 1-4, 6 and 7 with all intermediate
-values, the labels, the addresses of Test Vector 5, examples of addresses
-that must be accepted or rejected, and the key derivation of Test Vector 8.
+Every value is computed by this directory's implementation (shared.py and
+layers.py): the payments of the CHIP's Test Vectors 1-4, 6 and 7 with all
+intermediate values, the labels, the addresses of Test Vector 5, examples of
+addresses that must be accepted or rejected, the key derivation of Test
+Vector 8, and the payments of the Extension to CATs:
+
+    vector_9_cat_payment  One CAT coin spent alone pays one unlabeled output
+                          in its asset (Test Vector 9).
+
+The entries of Vectors 1-8 have exactly the keys and the key order they had
+before the Extension to CATs, so that part of the file is byte-identical.
+New keys appear only on the new entries:
+
+    inputs[].wrapper               the input coin's wrapper: null for XCH, else
+                                   {"asset_id", "hidden_puzzle_hash"} (hex or null)
+    a_sum_sk                       a_sum, the sum of the inputs' synthetic secret keys
+    outputs[].ecdh_point           S = ((input_hash * a_sum) mod r) * B_scan
+    outputs[].wrapper              the asset W the output is paid in (as inputs[].wrapper)
+    outputs[].amount               the amount of the output coin (an integer)
+    outputs[].cat_inner_puzzle_hash  the cat_v2 layer's inner puzzle hash h' of
+                                   wrap(W, puzzle_hash); null for XCH
+    outputs[].wrapped_puzzle_hash  wrap(W, puzzle_hash), the output coin's puzzle hash
+    outputs[].hint                 the hint memo: puzzle_hash for a CAT, null for XCH
+    wrapper_list                   the block's wrapper list of the payment's coins,
+                                   in the CHIP's order ("Wrapper List of a Block")
+    negative_controls.detections_without_wrapper_list
+                                   the detections a scan with no wrapper list finds
+                                   among the output coins, each Coin(first input
+                                   coin_id, wrapped_puzzle_hash, amount)
 
 Usage:
     python gen_test_vectors.py <output.json>
@@ -23,9 +48,10 @@ import json
 import re
 import sys
 
-from chia_rs import PrivateKey
+from chia_rs import Coin, PrivateKey
 
 import shared
+from layers import Wrapper, sort_wrappers, wrap_puzzle_hash
 
 # The BLS12-381 base field modulus, used only to build an off-curve address case
 FIELD_MODULUS = 0x1A0111EA397FE69A4B1BA7B6434BACD764774B84F38512BF6730D2A0F6B0F6241EABFFFEB153FFFFB9FEFFFFFFFFAAAB
@@ -58,11 +84,40 @@ def test_coin_id(name: str) -> bytes:
     return hashlib.sha256(name.encode()).digest()
 
 
-def payment(name, description, sender_sks, coin_ids, recipients) -> dict:
+def test_hash(name: str) -> bytes:
+    """Asset IDs, hidden puzzle hashes and nonces of the vectors: SHA256 of a name."""
+    return hashlib.sha256(name.encode()).digest()
+
+
+def wrapper_json(wrapper: Wrapper | None):
+    """A wrapper as JSON: null for XCH, else its asset ID and hidden puzzle hash."""
+    if wrapper is None:
+        return None
+    hidden = wrapper.hidden_puzzle_hash
+    return {"asset_id": hx(wrapper.asset_id), "hidden_puzzle_hash": None if hidden is None else hx(hidden)}
+
+
+def payment(name, description, sender_sks, coin_ids, recipients, *,
+            coin_wrappers=None, output_wrappers=None, amounts=None) -> dict:
     """One payment with all intermediate values.
 
     recipients: list of (scan_sk, spend_sk, label m or None), in sender order.
+
+    Without coin_wrappers (Vectors 1-4, 6 and 7) the entry has exactly the
+    keys it always had. With them (the Extension to CATs, from Vector 9 on),
+    coin_wrappers gives the wrapper of each input coin (None for XCH),
+    output_wrappers the asset W of each recipient entry and amounts its
+    amount, and the entry carries the extra fields listed in the module
+    docstring.
     """
+    extended = coin_wrappers is not None
+    if extended:
+        assert len(coin_wrappers) == len(coin_ids)
+        assert len(output_wrappers) == len(amounts) == len(recipients)
+        # Fail step of SendSilentPayment: an output must be created by a coin
+        # of the same asset in the spend group.
+        assert all(w in coin_wrappers for w in output_wrappers)
+
     entries = []
     for scan_sk, spend_sk, m in recipients:
         label_scalar, address_spend_pk = 0, spend_sk.get_g1()
@@ -76,12 +131,14 @@ def payment(name, description, sender_sks, coin_ids, recipients) -> dict:
     )
 
     pk_sum = shared.aggregate_sender_pks([sk.get_g1() for sk in sender_sks])
+    input_hash = shared.compute_input_hash(coin_ids, pk_sum)
+    a_sum = shared.aggregate_sender_sks(sender_sks)
     outputs = []
-    for (scan_sk, spend_sk, m, label_scalar, address_spend_pk), out in zip(entries, derived):
+    for n, ((scan_sk, spend_sk, m, label_scalar, address_spend_pk), out) in enumerate(zip(entries, derived)):
         spend_tweak = shared.combine_spend_tweak(out["t_k"], label_scalar)
         onetime_sk = shared.derive_onetime_sk_full(spend_sk, spend_tweak)
         assert onetime_sk.get_g1() == out["onetime_pk"]
-        outputs.append({
+        output = {
             "recipient": {
                 "scan_sk": hx(scan_sk), "scan_pk": hx(scan_sk.get_g1()),
                 "spend_sk": hx(spend_sk), "spend_pk": hx(spend_sk.get_g1()),
@@ -94,21 +151,86 @@ def payment(name, description, sender_sks, coin_ids, recipients) -> dict:
             "puzzle_hash": hx(out["puzzle_hash"]),
             "spend_tweak": int_hex(spend_tweak),
             "onetime_sk": hx(onetime_sk),
-        })
+        }
+        if extended:
+            wrapper = output_wrappers[n]
+            puzzle_hash = bytes(out["puzzle_hash"])
+            # S = ((input_hash * a_sum) mod r) * B_scan, whose hash is the shared secret
+            scalar = input_hash * int.from_bytes(bytes(a_sum), "big") % shared.GROUP_ORDER
+            ecdh_point = shared.scalar_mult_g1(scalar, scan_sk.get_g1())
+            assert hashlib.sha256(bytes(ecdh_point)).digest() == bytes(out["shared_secret"])
+            output.update({
+                "ecdh_point": hx(ecdh_point),
+                "wrapper": wrapper_json(wrapper),
+                "amount": amounts[n],
+                "cat_inner_puzzle_hash": None if wrapper is None else hx(wrapper.inner_puzzle_hash(puzzle_hash)),
+                "wrapped_puzzle_hash": hx(wrap_puzzle_hash(wrapper, puzzle_hash)),
+                "hint": None if wrapper is None else hx(puzzle_hash),
+            })
+        outputs.append(output)
 
-    return {
+    inputs = []
+    for i, (sk, coin_id) in enumerate(zip(sender_sks, coin_ids)):
+        entry = {"synthetic_sk": hx(sk), "synthetic_pk": hx(sk.get_g1()), "coin_id": hx(coin_id)}
+        if extended:
+            entry["wrapper"] = wrapper_json(coin_wrappers[i])
+        inputs.append(entry)
+
+    vector = {
         "name": name,
         "description": description,
-        "inputs": [
-            {"synthetic_sk": hx(sk), "synthetic_pk": hx(sk.get_g1()), "coin_id": hx(coin_id)}
-            for sk, coin_id in zip(sender_sks, coin_ids)
-        ],
+        "inputs": inputs,
         "a_sum_pk": hx(pk_sum),
+    }
+    if extended:
+        vector["a_sum_sk"] = hx(a_sum)
+    vector.update({
         "coin_id_l": hx(min(coin_ids)),
-        "input_hash": int_hex(shared.compute_input_hash(coin_ids, pk_sum)),
+        "input_hash": int_hex(input_hash),
         "tweak_point": hx(shared.compute_tweak_point(coin_ids, pk_sum)),
         "outputs": outputs,
-    }
+    })
+    if extended:
+        wrapper_list = sort_wrappers(coin_wrappers)
+        vector["wrapper_list"] = [wrapper_json(w) for w in wrapper_list]
+        vector["negative_controls"] = {
+            "detections_without_wrapper_list": _detections_without_wrappers(
+                vector, entries, wrapper_list, coin_ids[0],
+            ),
+        }
+    return vector
+
+
+def vector_output_coins(vector: dict, parent: bytes) -> list[Coin]:
+    """The output coins of an extended payment: Coin(parent, wrapped_puzzle_hash, amount)."""
+    return [
+        Coin(parent, bytes.fromhex(out["wrapped_puzzle_hash"]), out["amount"])
+        for out in vector["outputs"]
+    ]
+
+
+def _detections_without_wrappers(vector, entries, wrapper_list, parent) -> int:
+    """How many outputs each recipient detects with no wrapper list.
+
+    The scan with the payment's wrapper list must find every output; the
+    count without it is the vector's negative control.
+    """
+    coins = vector_output_coins(vector, parent)
+    tweak_point = bytes.fromhex(vector["tweak_point"])
+    without = 0
+    found = 0
+    seen = set()
+    for scan_sk, spend_sk, _m, _ls, _apk in entries:
+        if bytes(scan_sk) in seen:
+            continue
+        seen.add(bytes(scan_sk))
+        used = [e[2] for e in entries if bytes(e[0]) == bytes(scan_sk) and e[2] is not None]
+        labels = shared.build_label_map(scan_sk, used)
+        spend_pk = spend_sk.get_g1()
+        found += len(shared.scan_tweak_point(scan_sk, spend_pk, tweak_point, coins, wrapper_list, labels=labels))
+        without += len(shared.scan_tweak_point(scan_sk, spend_pk, tweak_point, coins, labels=labels))
+    assert found == len(coins)
+    return without
 
 
 def raw_address(prefix: str, version: int, payload: bytes) -> str:
@@ -125,6 +247,7 @@ def build_vectors() -> dict:
     ]
     a_scan, a_spend = secret_key(RECIPIENT_A_SCAN_SK), secret_key(RECIPIENT_A_SPEND_SK)
     b_scan, b_spend = secret_key(RECIPIENT_B_SCAN_SK), secret_key(RECIPIENT_B_SPEND_SK)
+    vector_9_asset = Wrapper(test_hash("test-vector-9-asset"))
 
     payments = [
         payment(
@@ -160,6 +283,13 @@ def build_vectors() -> dict:
             "One input, one change output to the recipient's own label m = 0.",
             [sender[0]], [test_coin_id("test-vector-7-coin")],
             [(a_scan, a_spend, 0)],
+        ),
+        payment(
+            "vector_9_cat_payment",
+            "One CAT coin spent alone pays one unlabeled output in its asset.",
+            [sender[0]], [test_coin_id("test-vector-9-coin")],
+            [(a_scan, a_spend, None)],
+            coin_wrappers=[vector_9_asset], output_wrappers=[vector_9_asset], amounts=[1000],
         ),
     ]
 

@@ -610,10 +610,12 @@ def scan_for_silent_payment(
     sender_pk: G1Element,
     coin_ids: list[bytes],
     outputs: list[Coin],
+    wrappers: Iterable = (),
     labels: dict[bytes, int] | None = None,
     output_filter: Callable[[Coin], bool] | None = None,
 ) -> list[dict]:
-    """Procedure ScanForSilentPayment ("Scanning a Spend Group").
+    """Procedure ScanForSilentPayment ("Scanning a Spend Group"), with the
+    changes of Changes to the Procedures (Extension to CATs).
 
     Needs only the scan SECRET key and the spend PUBLIC key.
 
@@ -624,6 +626,11 @@ def scan_for_silent_payment(
             in the spend group (for a single-input group, the one key).
         coin_ids: Coin IDs of all coins in the spend group.
         outputs: The output coins to check (see "Output Matching Scope").
+        wrappers: The block's wrapper list ("Wrapper List of a Block"), each
+            wrapper W having a method wrap(h) that gives wrap(W, h) (see
+            layers.Wrapper). Every candidate is tested bare and under every
+            wrapper of the list ("Matching Outputs under Wrappers"). With no
+            wrappers, every candidate is tested bare only (XCH).
         labels: Optional dict mapping bytes(label_pk) -> m. The change label
             m = 0 is checked even when it is not in the dict.
         output_filter: Optional wallet policy (a dust filter, for example).
@@ -634,14 +641,17 @@ def scan_for_silent_payment(
         One dict for EVERY output coin that carries a matching puzzle hash,
         with keys: coin (Coin), coin_id (bytes), k (output index), label
         (int|None), t_k (int), spend_tweak (int, (t_k + label_scalar) mod r),
-        puzzle_hash (bytes), onetime_pk (G1Element). No secret key is
-        derived here; see derive_onetime_sk_full.
+        puzzle_hash (bytes, the BARE one-time puzzle hash, also for a CAT
+        coin), onetime_pk (G1Element), and wrapper (the wrapper W under
+        which the coin matched: None for a bare XCH coin, else one of
+        `wrappers`; the coin's puzzle hash is wrap(W, puzzle_hash)). No
+        secret key is derived here; see derive_onetime_sk_full.
     """
     tweak_point = compute_tweak_point(coin_ids, sender_pk)
     if tweak_point is None:
         return []  # identity key sum or zero input_hash: skip this group
     return _scan_with_tweak_point(
-        scan_sk, spend_pk, tweak_point, outputs, labels, output_filter
+        scan_sk, spend_pk, tweak_point, outputs, wrappers, labels, output_filter
     )
 
 
@@ -650,10 +660,15 @@ def scan_tweak_point(
     spend_pk: G1Element,
     tweak_point: bytes,
     outputs: list[Coin],
+    wrappers: Iterable = (),
     labels: dict[bytes, int] | None = None,
     output_filter: Callable[[Coin], bool] | None = None,
 ) -> list[dict]:
     """Scan with a tweak point received from another party ("Tweak Points").
+
+    This is ScanForSilentPayment ("Scanning a Spend Group"), with the
+    changes of Changes to the Procedures, from the point where the tweak
+    point is known.
 
     `tweak_point` is the 48-byte serialization of T = input_hash * A_sum. It
     is validated (valid G1 element, in the prime-order subgroup, not the
@@ -662,12 +677,13 @@ def scan_tweak_point(
 
     A tweak point carries no parent information, so `outputs` should be all
     additions of the block that were created by a coin spend ("Output
-    Matching Scope"). The remaining arguments and the result are those of
-    scan_for_silent_payment.
+    Matching Scope"). Nor does it carry the block's wrapper list, which
+    the caller passes as `wrappers`. The remaining arguments and the result
+    (including the "wrapper" key) are those of scan_for_silent_payment.
     """
     point = parse_g1_point(bytes(tweak_point), "tweak point")
     return _scan_with_tweak_point(
-        scan_sk, spend_pk, point, outputs, labels, output_filter
+        scan_sk, spend_pk, point, outputs, wrappers, labels, output_filter
     )
 
 
@@ -676,10 +692,18 @@ def _scan_with_tweak_point(
     spend_pk: G1Element,
     tweak_point: G1Element,
     outputs: list[Coin],
+    wrappers: Iterable,
     labels: dict[bytes, int] | None,
     output_filter: Callable[[Coin], bool] | None,
 ) -> list[dict]:
-    """The part of ScanForSilentPayment that follows the tweak point."""
+    """The part of ScanForSilentPayment ("Scanning a Spend Group"), with the
+    changes of Changes to the Procedures, that follows the tweak point.
+
+    Each candidate is tested under the forms [None] followed by `wrappers`:
+    under None the coin's puzzle hash is the candidate itself, under W it is
+    W.wrap(candidate). Every coin that matches under any form is recorded
+    with "wrapper" set to that form, and the scan continues to k+1.
+    """
     shared_secret = compute_shared_secret_from_tweak_point(scan_sk, tweak_point)
 
     # Always check the change label m = 0; try labels in ascending order of m.
@@ -694,10 +718,22 @@ def _scan_with_tweak_point(
     for coin in outputs:
         coins_by_puzzle_hash.setdefault(bytes(coin.puzzle_hash), []).append(coin)
 
+    # The bare form first, then the block's wrappers (duck-typed: W.wrap(h)).
+    forms = [None, *wrappers]
+
+    def matches(puzzle_hash: bytes) -> list[tuple[object, Coin]]:
+        """Every (form, coin) whose coin carries the candidate under that form."""
+        found = []
+        for wrapper in forms:
+            coin_ph = puzzle_hash if wrapper is None else wrapper.wrap(puzzle_hash)
+            for coin in coins_by_puzzle_hash.get(bytes(coin_ph), []):
+                found.append((wrapper, coin))
+        return found
+
     detected: list[dict] = []
 
-    def record(k, tweak, label, label_scalar, onetime_pk, puzzle_hash):
-        for coin in coins_by_puzzle_hash[puzzle_hash]:
+    def record(found, k, tweak, label, label_scalar, onetime_pk, puzzle_hash):
+        for wrapper, coin in found:
             # Wallet policy only decides what is reported. It never decides
             # whether the scan continues to k+1.
             if output_filter is not None and not output_filter(coin):
@@ -708,6 +744,7 @@ def _scan_with_tweak_point(
                 "t_k": tweak,
                 "spend_tweak": combine_spend_tweak(tweak, label_scalar),
                 "puzzle_hash": puzzle_hash, "onetime_pk": onetime_pk,
+                "wrapper": wrapper,
             })
 
     for k in range(K_MAX):
@@ -717,25 +754,27 @@ def _scan_with_tweak_point(
         base_pk = derive_onetime_pk_full(spend_pk, tweak)
         base_ph = puzzle_hash_for_pk(base_pk)
 
-        # The unlabeled candidate is tried first.
-        if base_ph in coins_by_puzzle_hash:
-            record(k, tweak, None, 0, base_pk, base_ph)
+        # The unlabeled candidate is tried first, bare and under every wrapper.
+        found = matches(base_ph)
+        if found:
+            record(found, k, tweak, None, 0, base_pk, base_ph)
             continue
 
         # Labels are checked by forward computation; the first match wins.
-        found = False
+        matched = False
         for m, label_pk_bytes in label_entries:
             labeled_pk = base_pk + G1Element.from_bytes(label_pk_bytes)
             labeled_ph = puzzle_hash_for_pk(labeled_pk)
-            if labeled_ph in coins_by_puzzle_hash:
+            found = matches(labeled_ph)
+            if found:
                 label_scalar, label_pk = generate_label(scan_sk, m)
                 if bytes(label_pk) != label_pk_bytes:
                     raise ValueError(f"label map entry for m = {m} does not belong to this scan key")
-                record(k, tweak, m, label_scalar, labeled_pk, labeled_ph)
-                found = True
+                record(found, k, tweak, m, label_scalar, labeled_pk, labeled_ph)
+                matched = True
                 break
 
-        if not found:
+        if not matched:
             break
 
     return detected
