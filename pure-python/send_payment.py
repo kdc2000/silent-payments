@@ -251,13 +251,15 @@ def owned_from_detection(detection: dict, coin_spends: list[CoinSpend], spend_sk
     wrapper). The one-time key is (b_spend + spend_tweak) mod r, the only
     step that needs the spend secret key. A CAT coin also needs its lineage,
     read from the spend of its parent in the block that created it
-    (`coin_spends`).
+    (`coin_spends`); ValueError if that spend is not there.
     """
     onetime_sk = derive_onetime_sk_full(spend_sk, detection["spend_tweak"])
     lineage = None
     if detection["wrapper"] is not None:
         parent_id = bytes(detection["coin"].parent_coin_info)
-        parent = next(cs for cs in coin_spends if bytes(cs.coin.name()) == parent_id)
+        parent = next((cs for cs in coin_spends if bytes(cs.coin.name()) == parent_id), None)
+        if parent is None:
+            raise ValueError(f"the spend of parent {parent_id.hex()} is not in coin_spends")
         lineage = lineage_for_child(parent)
     return OwnedCoin(detection["coin"], onetime_sk, detection["wrapper"], lineage)
 

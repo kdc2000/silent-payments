@@ -285,6 +285,21 @@ def test_owned_from_detection_derives_the_one_time_key_and_lineage():
     assert_checked(respend)
 
 
+def test_owned_from_detection_without_the_parent_spend_raises_value_error():
+    """A CAT detection with coin_spends that are not the creating block's is
+    a ValueError naming the parent, not a bare StopIteration (which map() or
+    a generator would swallow, silently dropping the coin)."""
+    cat = cat_coin(1, CAT, 0xF0)
+    bundle, _ = send_payment.build_send([cat], [payment(600, CAT)], CHANGE_PH, agg_sig_data=TESTNET11_GENESIS)
+    (d,) = scanner.scan_block(SCAN_SK, SPEND_PK, list(bundle.coin_spends), additions_of(bundle))
+
+    parent = bytes(d["coin"].parent_coin_info).hex()
+    with pytest.raises(ValueError, match=f"the spend of parent {parent} is not in coin_spends"):
+        send_payment.owned_from_detection(d, [], SPEND_SK)
+    with pytest.raises(ValueError):
+        list(map(lambda det: send_payment.owned_from_detection(det, [], SPEND_SK), [d]))
+
+
 # =====================================================================
 # The scripts report a CAT detection
 # =====================================================================
