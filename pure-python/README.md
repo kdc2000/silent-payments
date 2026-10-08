@@ -15,7 +15,22 @@ this component is to keep that crypto path small and auditable.
 The CHIP is the specification. Docstrings and comments refer to its sections
 by name (for example "Inputs for Shared Secret Derivation" or "Scanning a
 Spend Group"), and the function that implements a procedure of the CHIP says
-so.
+so. The reference implements the whole of version 0: XCH, the Extension to
+CATs (CATs and revocable CATs held in the standard puzzle) and payments
+through settlement coins (offers).
+
+## Modules
+
+| Module | What it holds | CHIP sections |
+|---|---|---|
+| `shared.py` | Keys, addresses, labels, the sender's derivation and the scan of one spend group, bech32m | Silent Payment Address, Key Derivation, Sending, Scanning a Spend Group, Labeling, Recognizing an Eligible Spend, Matching Outputs under Wrappers |
+| `layers.py` | Wrappers, `wrap(W, h)`, the `cat_v2` and revocation layers, `eligible_spend`, the wrapper of a CAT spend and the CHIP's wrapper order | Wrappers, Eligible CAT Spends, Wrapper List of a Block |
+| `groups.py` | The conditions and children of a spend, the `SpendGroup` view, `block_wrappers`, `group_outputs` | Spend Groups across Assets, Wrapper List of a Block, Appendix A (cut-through) |
+| `scanner.py` | Spend groups (the one grouping implementation), tweak points, `scan_block`, the block-range scanner | Inputs for Shared Secret Derivation, Scanning a Block, Output Matching Scope, Tweak Points, Changes to the Procedures |
+| `send_payment.py` | The XCH script and its builder; `build_send` for XCH and CATs from one spend group | Sending, Outputs in CATs, Changes to the Procedures |
+| `offers.py` | The payment encoding, the settlement announcement, `derive_settlement_outputs`, a two-party trade | Payments through Settlement Coins |
+| `check.py` | `check_bundle`, a local check of a spend bundle before it is sent (not consensus) | — |
+| `scan_coin.py`, `spend_coin.py`, `generate_address.py` | Command-line scripts | Spending, Labeling |
 
 ## What this is (and isn't)
 
@@ -30,7 +45,8 @@ so.
 See `requirements.txt`. The footprint is intentionally minimal:
 
 - `chia_rs` — BLS primitives, CLVM `Program`, coin-id hashing.
-- `chia-puzzles-py` — the standard `p2_delegated_puzzle_or_hidden_puzzle`.
+- `chia-puzzles-py` — the standard `p2_delegated_puzzle_or_hidden_puzzle`,
+  `cat_v2`, the CHIP-0038 revocation layer and `settlement_payments`.
 - `requests` — HTTP for the optional Sage wallet RPC path.
 - `pytest` — to run the test suite.
 
@@ -91,9 +107,11 @@ on the command line.
 *secret* key and the spend *public* key, given with `--scan-key` and
 `--spend-pubkey`. They never print a secret key. For each detected coin they
 report the output index `k`, the label, and the *spend tweak*
-`(t_k + label_scalar) mod r`. `spend_coin.py`, which holds the spend secret
-key, derives the one-time key as `(b_spend + spend tweak) mod r`; pass the
-tweak with `--tweak` to skip its own scan.
+`(t_k + label_scalar) mod r`, and the asset: XCH, or the CAT's asset ID.
+`spend_coin.py`, which holds the spend secret key, derives the one-time key
+as `(b_spend + spend tweak) mod r`; pass the tweak with `--tweak` to skip its
+own scan. It spends XCH outputs and refuses a CAT output, which is spent
+with `send_payment.owned_from_detection` and `send_payment.spend_owned_coins`.
 
 **Sending.** The one-time address depends on the exact set of coins that are
 spent, so `send_payment.py --amount N` builds the whole transaction itself:
@@ -108,10 +126,16 @@ addresses.
 ## Scanner detection model
 
 The scanner (`scanner.py`) forms the block's *spend groups* and runs the
-detection procedure on each one. Only *eligible spends* take part: coin
-spends whose puzzle reveal is exactly the standard puzzle curried with one
-public key. Any other spend (a CAT, an NFT, any puzzle that wraps the
-standard puzzle) contributes no key, no coin ID and no edge.
+detection procedure on each one. Only *eligible spends* take part
+(`layers.eligible_spend`, "Eligible CAT Spends"): coin spends whose puzzle is
+the standard puzzle curried with one public key, either bare (XCH), inside
+`cat_v2` (a CAT), or inside `cat_v2` and the CHIP-0038 revocation layer spent
+on the holder's path (a revocable CAT). Each layer must match exactly: the
+module hash, the curried arguments and the tree hash of the whole layer. The
+key is the synthetic public key of that standard puzzle. Any other spend (an
+NFT, a CAT inside a CAT, a CAT around an offer's settlement coin, a revocable
+CAT spent through the issuer's hidden path, any other puzzle that wraps the
+standard puzzle) contributes no key, no coin ID and no edge in version 0.
 
 - **Pass 1 — single-input groups.** Every eligible spend is a group on its
   own. The sender's synthetic public key is taken from the puzzle reveal,
@@ -132,6 +156,23 @@ standard puzzle) contributes no key, no coin ID and no edge.
   parties out: a spend that asserts a victim's coin id creates only a one-way
   edge and stays outside the victim's group.
 
+  The vertices are the eligible spends of every asset, so one cycle over XCH
+  and CAT coins is one spend group, with one key sum and one output counter
+  across assets. A CAT spend's conditions are those of its full puzzle reveal
+  run with its solution, as consensus runs it.
+
+- **All additions, under every wrapper.** Every group is checked against
+  *all* additions of the block that were created by a coin spend, not only
+  against the children of its own coins ("Output Matching Scope"): a payment
+  to a party to an offer is created by a settlement coin, which is not in the
+  party's group. Each candidate one-time puzzle hash is tested bare and under
+  every wrapper of the block's *wrapper list* (`groups.block_wrappers`): the
+  distinct wrappers `W = (asset_id, hidden_ph)` of every `cat_v2` coin spent
+  in the block, eligible or not, in the CHIP's fixed order. A coin with
+  puzzle hash `wrap(W, p)` is a CAT output; the detection records `W` and
+  keeps `p`, the bare one-time puzzle hash. A block with no CAT spend has an
+  empty wrapper list, and the scan is the XCH-only one.
+
 For each group the scanner tries output indices `k = 0, 1, ...` up to
 `K_max = 2400`. At each index it tries the unlabeled candidate first, then
 the labels in ascending order (label 0, the change label, is always
@@ -149,10 +190,42 @@ on-chain linkage signal and is, by design, not detectable as a group.
 Everything a scanner needs from a spend group is one G1 point, the group's
 tweak point `T = input_hash · A_sum` (`shared.compute_tweak_point`,
 `scanner.block_tweak_points`). `scanner.scan_block_tweak_points` scans a block
-from tweak points supplied by another party: each point is validated (valid,
-in the prime-order subgroup, not the identity) before it is multiplied by the
-scan secret key, and is matched against all additions of the block that were
-created by a coin spend.
+from tweak points supplied by another party. Tweak points do not carry the
+block's wrapper list, so the scanner also needs that list, from the same
+party. Each point is validated (valid, in the prime-order subgroup, not the
+identity) before it is multiplied by the scan secret key; a point that fails
+is skipped, so one bad point cannot hide the block's other payments. Each
+point is matched against all additions of the block that were created by a
+coin spend, bare and under every wrapper of the list.
+
+## Sending across assets
+
+`send_payment.build_send` builds a payment that spends, and pays, XCH, CATs
+and revocable CATs from one spend group. Every coin given to it is in one
+`ASSERT_CONCURRENT_SPEND` cycle, whatever its asset; the derivation runs once
+over all coins and all payments, so outputs to one scan key get `k = 0, 1,
+...` in payment order across assets. Each output is created by a coin of its
+asset: an XCH output is `CREATE_COIN(p, amount)` with no memo, a CAT output is
+`CREATE_COIN(p, amount, (p))`, hinted with the bare one-time puzzle hash, and
+the CAT layer (with the revocation layer for a revocable CAT) wraps it to
+`wrap(W, p)`. A payment in an asset no coin of the group holds is refused.
+`check.check_bundle` checks a built bundle locally before it is sent. The
+`send_payment.py` script itself stays XCH-only.
+
+## Offers
+
+A party to an offer can be paid at a silent payment address
+("Payments through Settlement Coins"). `offers.derive_settlement_outputs`
+implements the procedure DeriveSettlementOutputs: the party derives its
+requested payments from its own spend group, in one `k` sequence with its own
+outputs (its change), and asserts one settlement announcement for each asset
+over all of its requested payments in that asset. A requested payment is
+encoded `(p, amount, ())` for XCH and `(p, amount, (p))` for a CAT; the
+announcement is `SHA256(wrap(W, SETTLEMENT_PAYMENTS_HASH) || tree_hash((nonce
+. payments)))`. `offers.build_trade` builds a complete two-party trade
+offline. The scanner needs nothing offer-specific: the payment is one of the
+block's additions, and a CAT settlement coin puts its wrapper in the block's
+wrapper list.
 
 ## Tests
 
@@ -174,7 +247,12 @@ The suite needs no node; chain access is mocked. It covers:
   (`tests/test_required_behaviors.py`);
 - the block scanner against mocked `coinset` responses
   (`tests/test_scanner.py`), protocol primitives (`tests/test_protocol.py`),
-  and the sender's condition cycle (`tests/test_send_payment.py`).
+  and the sender's condition cycle (`tests/test_send_payment.py`);
+- the Extension to CATs: eligible spends, the wrapper list, spend groups
+  across assets and the block scan (`tests/test_cats.py`), sending XCH and
+  CATs from one group (`tests/test_send_cats.py`), and the settlement
+  payment encoding, DeriveSettlementOutputs and a trade
+  (`tests/test_offers_unit.py`).
 
 ## Test vector generator
 
