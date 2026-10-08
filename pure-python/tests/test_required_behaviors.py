@@ -1151,6 +1151,7 @@ def test_scan_coin_script(mode, monkeypatch, capsys):
 
     assert "MATCH! This coin belongs to you." in out
     assert f"{spend_tweak:064x}" in out
+    assert "Label:                 none\nAsset:                 XCH\n" in out
     for secret in secrets:
         assert secret not in out
 
