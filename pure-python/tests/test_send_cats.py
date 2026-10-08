@@ -309,6 +309,26 @@ def test_scan_coin_reports_the_asset_of_a_cat_output(monkeypatch, capsys):
     assert f"Asset:                 {ASSET.hex()}\n" in out
 
 
+def test_scanner_cli_reports_a_cat_output_as_a_cat(monkeypatch, capsys):
+    """The block-range scanner names the asset, gives the amount in CAT units
+    and prints the coin's own (wrapped) puzzle hash, never the bare one-time
+    puzzle hash as if it were an XCH address."""
+    import scanner
+    from shared import puzzle_hash_to_address
+    blocks, coin = _cat_paid_block()
+    monkeypatch.setattr(sys, "argv", ["scanner.py", "-s", "77", "-e", "77"] + TEST_MNEMONIC.split())
+    with patch("scanner.subprocess.run", side_effect=mock_coinset(blocks)):
+        scanner.main()
+    out = capsys.readouterr().out
+    assert f"  Coin ID:      {coin.name().hex()}\n" in out
+    assert f"  Asset:        {ASSET.hex()}\n" in out
+    assert "  Amount:       800 CAT mojos\n" in out
+    assert f"  Puzzle hash:  {coin.puzzle_hash.hex()}\n" in out
+    assert "  Address:" not in out
+    (inner,) = [line for line in out.splitlines() if line.startswith("  Inner address: ")]
+    assert inner.split()[-1] != puzzle_hash_to_address(coin.puzzle_hash)
+
+
 def test_spend_coin_refuses_a_cat_output(monkeypatch, capsys):
     import spend_coin
     blocks, coin = _cat_paid_block()

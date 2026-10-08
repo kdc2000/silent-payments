@@ -457,6 +457,17 @@ def wrapper_json(wrapper: Wrapper | None) -> dict | None:
     return {"asset_id": wrapper.asset_id.hex(), "hidden_puzzle_hash": None if hidden is None else hidden.hex()}
 
 
+def asset_description(wrapper: dict | None) -> str:
+    """The asset of a detection: "XCH", or the CAT's asset ID in hex, with the
+    hidden puzzle hash of a revocable CAT."""
+    if wrapper is None:
+        return "XCH"
+    text = wrapper["asset_id"]
+    if wrapper["hidden_puzzle_hash"] is not None:
+        text += f" (revocable, hidden puzzle hash {wrapper['hidden_puzzle_hash']})"
+    return text
+
+
 def process_block(
     height: int,
     scan_sk: PrivateKey,
@@ -471,9 +482,10 @@ def process_block(
     outputs that follow it.
 
     Returns one dict per detected coin with keys coin_id, parent_coin_info,
-    puzzle_hash (the bare one-time puzzle hash), spend_tweak (hex), amount,
-    block_height, k, label, inputs and wrapper: None for an XCH coin, else
-    {"asset_id": hex, "hidden_puzzle_hash": hex or None}.
+    puzzle_hash (the bare one-time puzzle hash), coin_puzzle_hash (the coin's
+    own puzzle hash: wrap(W, puzzle_hash), equal to puzzle_hash for XCH),
+    spend_tweak (hex), amount, block_height, k, label, inputs and wrapper:
+    None for an XCH coin, else {"asset_id": hex, "hidden_puzzle_hash": hex or None}.
     """
     coin_spends, additions = fetch_block(height)
     output_filter = (lambda coin: coin.amount >= min_amount) if min_amount > 0 else None
@@ -487,6 +499,7 @@ def process_block(
             "amount": coin.amount,
             "block_height": height,
             "puzzle_hash": d["puzzle_hash"].hex(),
+            "coin_puzzle_hash": bytes(coin.puzzle_hash).hex(),
             "k": d["k"],
             "label": d["label"],
             "spend_tweak": f"{d['spend_tweak']:064x}",
@@ -695,17 +708,24 @@ def main():
     print(file=sys.stderr)
 
     for d in detections:
-        address = puzzle_hash_to_address(bytes.fromhex(d["puzzle_hash"]))
         if d["label"] is None:
             label_str = "none"
         elif d["label"] == 0:
             label_str = "0 (change)"
         else:
             label_str = str(d["label"])
+        is_xch = d["wrapper"] is None
         print(f"  Coin ID:      {d['coin_id']}")
-        print(f"  Amount:       {d['amount']} mojos")
+        print(f"  Asset:        {asset_description(d['wrapper'])}")
+        print(f"  Amount:       {d['amount']} {'mojos' if is_xch else 'CAT mojos'}")
         print(f"  Block Height: {d['block_height']}")
-        print(f"  Address:      {address}")
+        print(f"  Puzzle hash:  {d['coin_puzzle_hash']}")
+        if is_xch:
+            print(f"  Address:      {puzzle_hash_to_address(bytes.fromhex(d['puzzle_hash']))}")
+        else:
+            # The address of the one-time puzzle hash inside the CAT layers
+            # (a CAT wallet's receive address), not of the coin's puzzle hash.
+            print(f"  Inner address: {puzzle_hash_to_address(bytes.fromhex(d['puzzle_hash']))}")
         print(f"  Output index: {d['k']}")
         print(f"  Label:        {label_str}")
         print(f"  Spend tweak:  {d['spend_tweak']}")

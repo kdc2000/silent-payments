@@ -26,7 +26,7 @@ Usage:
 import argparse
 
 from shared import build_label_map, load_scan_keys
-from scanner import detect_coin, parse_label_indices, strip_0x
+from scanner import asset_description, detect_coin, parse_label_indices, strip_0x
 
 parser = argparse.ArgumentParser(description="Check if a coin belongs to a silent payment recipient")
 parser.add_argument("coin_id", help="Coin ID hex to check")
@@ -36,17 +36,6 @@ parser.add_argument("--scan-key", help="Scan SECRET key hex (watch-only mode, wi
 parser.add_argument("--spend-pubkey", help="Spend PUBLIC key hex (watch-only mode, with --scan-key)")
 parser.add_argument("--labels", help="Comma-separated label indices to check (e.g., 1,2,3). "
                                      "The change label 0 is always checked.")
-
-
-def asset_description(wrapper: dict | None) -> str:
-    """The asset of a detection: "XCH", or the CAT's asset ID in hex, with the
-    hidden puzzle hash of a revocable CAT."""
-    if wrapper is None:
-        return "XCH"
-    text = wrapper["asset_id"]
-    if wrapper["hidden_puzzle_hash"] is not None:
-        text += f" (revocable, hidden puzzle hash {wrapper['hidden_puzzle_hash']})"
-    return text
 
 
 def main():
