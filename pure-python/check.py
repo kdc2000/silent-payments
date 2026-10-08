@@ -14,7 +14,7 @@ from typing import Callable
 
 from chia_rs import AugSchemeMPL, G1Element, SpendBundle
 
-from groups import children, conditions
+from groups import CREATE_COIN, children, conditions
 
 AGG_SIG_UNSAFE, AGG_SIG_ME = b"\x31", b"\x32"
 RESERVE_FEE = b"\x34"
@@ -31,8 +31,11 @@ def check_bundle(
     `agg_sig_data` is the network's AGG_SIG_ME additional data.
     `is_unspent(coin_id)`, when given, says whether a coin exists unspent on
     chain; coins created and spent within the bundle are not asked about.
-    A malformed condition (a non-atom argument, an AGG_SIG key that is not a
-    G1 point) is reported as a problem, never raised.
+    A malformed condition (a non-atom argument, an AGG_SIG condition with
+    fewer than two arguments or a key that is not a G1 point, a CREATE_COIN
+    whose puzzle hash is not 32 bytes or whose amount is negative) is reported
+    as a problem, never raised. The fee still counts the amount of a
+    CREATE_COIN that is malformed only in its puzzle hash.
     """
     problems: list[str] = []
     spent = {bytes(cs.coin.name()): cs for cs in bundle.coin_spends}
@@ -45,6 +48,7 @@ def check_bundle(
     concurrent: list[tuple[bytes, bytes]] = []
     pks, msgs = [], []
     reserved = 0
+    uncounted = 0  # amounts of malformed CREATE_COINs, which children() leaves out
     for coin_id, cs in spent.items():
         if bytes(cs.puzzle_reveal.get_tree_hash()) != bytes(cs.coin.puzzle_hash):
             problems.append(f"{coin_id.hex()[:12]}: puzzle reveal does not match the coin")
@@ -56,8 +60,16 @@ def check_bundle(
                 problems.append(f"{coin_id.hex()[:12]}: creates the same coin twice")
             created[bytes(coin.name())] = coin.amount
         for op, args in conds:
-            if op in (AGG_SIG_ME, AGG_SIG_UNSAFE) and len(args) >= 2:
-                if args[0] is None or args[1] is None:
+            if op == CREATE_COIN:
+                amount = None
+                if len(args) >= 2 and args[1] is not None:
+                    amount = int.from_bytes(args[1], "big", signed=True)
+                if amount is None or amount < 0 or args[0] is None or len(args[0]) != 32:
+                    problems.append(f"{coin_id.hex()[:12]}: malformed CREATE_COIN condition")
+                    if amount is not None and amount > 0:
+                        uncounted += amount
+            elif op in (AGG_SIG_ME, AGG_SIG_UNSAFE):
+                if len(args) < 2 or args[0] is None or args[1] is None:
                     problems.append(f"{coin_id.hex()[:12]}: malformed AGG_SIG condition")
                     continue
                 try:
@@ -98,7 +110,7 @@ def check_bundle(
         if is_unspent is not None and not is_unspent(coin_id):
             problems.append(f"{coin_id.hex()[:12]}: not an unspent coin on chain")
 
-    fee = sum(cs.coin.amount for cs in spent.values()) - sum(created.values())
+    fee = sum(cs.coin.amount for cs in spent.values()) - sum(created.values()) - uncounted
     if fee < 0:
         problems.append("creates more than it spends")
     if fee < reserved:

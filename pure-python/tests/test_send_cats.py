@@ -390,24 +390,31 @@ def test_spend_coin_refuses_a_cat_output(monkeypatch, capsys):
 # check_bundle reports a malformed condition instead of raising
 # =====================================================================
 
-@pytest.mark.parametrize("condition, problem", [
-    ([50, [1], b"message"], "malformed AGG_SIG condition"),
-    ([49, b"\x01" * 48, [1]], "malformed AGG_SIG condition"),
-    ([50, b"\x01" * 48, b"message"], "AGG_SIG key is not a G1 point"),
-    ([50, b"\x80" * 47, b"message"], "AGG_SIG key is not a G1 point"),
-    ([52, [1]], "malformed RESERVE_FEE condition"),
-    ([60, [1]], "malformed announcement condition"),
-    ([62, [1]], "malformed announcement condition"),
+@pytest.mark.parametrize("condition, problem, fee", [
+    ([50, [1], b"message"], "malformed AGG_SIG condition", 10),
+    ([49, b"\x01" * 48, [1]], "malformed AGG_SIG condition", 10),
+    ([50, b"\x01" * 48, b"message"], "AGG_SIG key is not a G1 point", 10),
+    ([50, b"\x80" * 47, b"message"], "AGG_SIG key is not a G1 point", 10),
+    ([52, [1]], "malformed RESERVE_FEE condition", 10),
+    ([60, [1]], "malformed announcement condition", 10),
+    ([62, [1]], "malformed announcement condition", 10),
+    # consensus rejects these four; the 5 mojos of the first are not counted as fee
+    ([51, b"\x01" * 31, 5], "malformed CREATE_COIN condition", 5),
+    ([51, b"\x01" * 32, [1]], "malformed CREATE_COIN condition", 10),
+    ([51, b"\x01" * 32, -5], "malformed CREATE_COIN condition", 10),
+    ([50, b"\xab" * 48], "malformed AGG_SIG condition", 10),
 ], ids=["agg_sig_me_pair_key", "agg_sig_unsafe_pair_message", "non_point_key", "short_key",
-        "reserve_fee_pair", "coin_announcement_pair", "puzzle_announcement_pair"])
-def test_check_bundle_reports_a_malformed_condition(condition, problem):
+        "reserve_fee_pair", "coin_announcement_pair", "puzzle_announcement_pair",
+        "create_coin_short_puzzle_hash", "create_coin_pair_amount", "create_coin_negative_amount",
+        "agg_sig_me_one_argument"])
+def test_check_bundle_reports_a_malformed_condition(condition, problem, fee):
     from chia_rs import G2Element, SpendBundle
     from check import check_bundle
 
     spend = conditions_puzzle_spend(b"\xab" * 32, 10, [condition])
-    problems, fee = check_bundle(SpendBundle([spend], G2Element()), TESTNET11_GENESIS)
+    problems, got_fee = check_bundle(SpendBundle([spend], G2Element()), TESTNET11_GENESIS)
     assert f"{bytes(spend.coin.name()).hex()[:12]}: {problem}" in problems
-    assert fee == 10
+    assert got_fee == fee
 
 
 # =====================================================================
