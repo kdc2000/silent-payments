@@ -370,6 +370,36 @@ def test_process_block_raises_when_a_spend_is_unavailable(response):
             scanner.process_block(77, _MNEMONIC_SCAN_SK, _MNEMONIC_SPEND_SK.get_g1())
 
 
+def test_scanner_cli_keeps_the_detections_before_an_unavailable_spend(monkeypatch, capsys):
+    """A block that cannot be scanned stops a range scan, but the detections
+    of the blocks before it are still printed, with the block to resume from,
+    and the exit status is non-zero."""
+    import json
+    from unittest.mock import MagicMock
+
+    blocks, coin = _cat_paid_block()
+    other = conditions_puzzle_spend(b"\xcd" * 32, 10, [])
+    blocks[78] = [other]
+    missing = other.coin.name().hex()
+    serve = mock_coinset(blocks)
+
+    def run(cmd, **kwargs):
+        if "get_puzzle_and_solution" in cmd and cmd[-1].removeprefix("0x") == missing:
+            return MagicMock(returncode=1, stdout="", stderr="503 Service Unavailable")
+        return serve(cmd, **kwargs)
+
+    monkeypatch.setattr(sys, "argv", ["scanner.py", "-s", "77", "-e", "78"] + TEST_MNEMONIC.split())
+    with patch("scanner.subprocess.run", side_effect=run):
+        with pytest.raises(SystemExit) as exc:
+            scanner.main()
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert f"  Coin ID:      {coin.name().hex()}\n" in captured.out
+    assert "Found 1 silent payment(s) before block 78:" in captured.err
+    assert f"block 78: the spend of {missing} is unavailable" in captured.err
+    assert "resume with -s 78." in captured.err
+
+
 def test_spend_coin_refuses_a_cat_output(monkeypatch, capsys):
     import spend_coin
     blocks, coin = _cat_paid_block()

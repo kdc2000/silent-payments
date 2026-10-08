@@ -517,6 +517,20 @@ def process_block(
     return detected
 
 
+class ScanIncomplete(RuntimeError):
+    """A range scan stopped at a block it could not scan.
+
+    `height` is the first block not scanned (resume with -s height),
+    `detections` what the blocks before it found, `reason` the error.
+    """
+
+    def __init__(self, height: int, detections: list[dict], reason: str):
+        super().__init__(f"stopped at block {height}: {reason}")
+        self.height = height
+        self.detections = detections
+        self.reason = reason
+
+
 def scan_blocks(
     scan_sk: PrivateKey,
     spend_pk: G1Element,
@@ -526,7 +540,12 @@ def scan_blocks(
     batch_size: int = 50,
     min_amount: int = 0,
 ) -> list[dict]:
-    """Scan a range of testnet11 blocks for silent payments."""
+    """Scan a range of testnet11 blocks for silent payments.
+
+    A block that cannot be scanned (fetch_block raises, or coinset fails)
+    stops the scan with ScanIncomplete, which carries the detections of the
+    blocks before it and the height to resume from.
+    """
     if end_height is None:
         end_height = get_tip_height()
 
@@ -537,11 +556,17 @@ def scan_blocks(
         batch_end = min(batch_start + batch_size, end_height + 1)
 
         # Find transaction blocks in this batch
-        tx_heights = get_tx_block_heights(batch_start, batch_end)
+        try:
+            tx_heights = get_tx_block_heights(batch_start, batch_end)
+        except RuntimeError as e:
+            raise ScanIncomplete(batch_start, all_detected, str(e)) from e
 
         # Process each transaction block
         for h in tx_heights:
-            results = process_block(h, scan_sk, spend_pk, labels, min_amount)
+            try:
+                results = process_block(h, scan_sk, spend_pk, labels, min_amount)
+            except RuntimeError as e:
+                raise ScanIncomplete(h, all_detected, str(e)) from e
             all_detected.extend(results)
 
         print(
@@ -585,6 +610,38 @@ def parse_label_indices(text: str | None) -> list[int]:
     if not text:
         return []
     return [int(x.strip()) for x in text.split(",") if x.strip()]
+
+
+def print_detections(detections: list[dict], scope: str = "") -> None:
+    """Print scan_blocks detections: a count on stderr, then one entry per coin on stdout."""
+    print(file=sys.stderr)
+    print(f"Found {len(detections)} silent payment(s){' ' + scope if scope else ''}:", file=sys.stderr)
+    print(file=sys.stderr)
+
+    for d in detections:
+        if d["label"] is None:
+            label_str = "none"
+        elif d["label"] == 0:
+            label_str = "0 (change)"
+        else:
+            label_str = str(d["label"])
+        is_xch = d["wrapper"] is None
+        print(f"  Coin ID:      {d['coin_id']}")
+        print(f"  Asset:        {asset_description(d['wrapper'])}")
+        print(f"  Amount:       {d['amount']} {'mojos' if is_xch else 'CAT mojos'}")
+        print(f"  Block Height: {d['block_height']}")
+        print(f"  Puzzle hash:  {d['coin_puzzle_hash']}")
+        if is_xch:
+            print(f"  Address:      {puzzle_hash_to_address(bytes.fromhex(d['puzzle_hash']))}")
+        else:
+            # The address of the one-time puzzle hash inside the CAT layers
+            # (a CAT wallet's receive address), not of the coin's puzzle hash.
+            print(f"  Inner address: {puzzle_hash_to_address(bytes.fromhex(d['puzzle_hash']))}")
+        print(f"  Output index: {d['k']}")
+        print(f"  Label:        {label_str}")
+        print(f"  Spend tweak:  {d['spend_tweak']}")
+        print()
+
 
 
 def main():
@@ -701,43 +758,22 @@ def main():
     print(file=sys.stderr)
 
     # Run the scan
-    detections = scan_blocks(
-        scan_sk, spend_pk,
-        start_height=args.start,
-        end_height=end_height,
-        labels=label_map,
-        batch_size=args.batch_size,
-        min_amount=args.min_amount,
-    )
-
-    # Print results
-    print(file=sys.stderr)
-    print(f"Found {len(detections)} silent payment(s):", file=sys.stderr)
-    print(file=sys.stderr)
-
-    for d in detections:
-        if d["label"] is None:
-            label_str = "none"
-        elif d["label"] == 0:
-            label_str = "0 (change)"
-        else:
-            label_str = str(d["label"])
-        is_xch = d["wrapper"] is None
-        print(f"  Coin ID:      {d['coin_id']}")
-        print(f"  Asset:        {asset_description(d['wrapper'])}")
-        print(f"  Amount:       {d['amount']} {'mojos' if is_xch else 'CAT mojos'}")
-        print(f"  Block Height: {d['block_height']}")
-        print(f"  Puzzle hash:  {d['coin_puzzle_hash']}")
-        if is_xch:
-            print(f"  Address:      {puzzle_hash_to_address(bytes.fromhex(d['puzzle_hash']))}")
-        else:
-            # The address of the one-time puzzle hash inside the CAT layers
-            # (a CAT wallet's receive address), not of the coin's puzzle hash.
-            print(f"  Inner address: {puzzle_hash_to_address(bytes.fromhex(d['puzzle_hash']))}")
-        print(f"  Output index: {d['k']}")
-        print(f"  Label:        {label_str}")
-        print(f"  Spend tweak:  {d['spend_tweak']}")
-        print()
+    try:
+        detections = scan_blocks(
+            scan_sk, spend_pk,
+            start_height=args.start,
+            end_height=end_height,
+            labels=label_map,
+            batch_size=args.batch_size,
+            min_amount=args.min_amount,
+        )
+    except ScanIncomplete as e:
+        # Keep what the blocks before the failing one found, then say where to resume.
+        print_detections(e.detections, f"before block {e.height}")
+        print(f"Error: {e.reason}", file=sys.stderr)
+        print(f"The scan stopped at block {e.height}; resume with -s {e.height}.", file=sys.stderr)
+        sys.exit(1)
+    print_detections(detections)
 
 
 if __name__ == "__main__":
