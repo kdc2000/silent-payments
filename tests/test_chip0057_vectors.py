@@ -27,9 +27,10 @@ What is checked, every value against the JSON:
   it, the change label detected with no label registered, two coins that share a
   one-time puzzle hash both reported, a zero key sum raising.
 
-The payment vectors of the Extension to CATs (``NEW_PAYMENT_NAMES``, from
-``vector_9_cat_payment`` on: CAT payments and payments through settlement coins)
-are known entries of the file, checked by ``test_vectors_file_shape``; they are
+The payment vectors of the Extension to CATs (``NEW_PAYMENT_NAMES``, Vectors 9
+to 11: CAT payments) and the payments through settlement coins in the list
+``settlement_payments`` (``NEW_SETTLEMENT_NAMES``, Vectors 12 and 13) are known
+entries of the file, checked by ``test_vectors_file_shape``; they are
 reproduced through the SDK once the SDK's Python API supports them. The pure-Python
 reference recomputes every value of them.
 
@@ -69,7 +70,16 @@ XCH_PAYMENT_NAMES = [
     "vector_6_two_outputs_one_recipient",
     "vector_7_change_label",
 ]
-NEW_PAYMENT_NAMES = ["vector_9_cat_payment"]
+NEW_PAYMENT_NAMES = [
+    "vector_9_cat_payment",
+    "vector_10_mixed_xch_cat_group",
+    "vector_11_revocable_cat",
+]
+# The payments through settlement coins, in the list settlement_payments.
+NEW_SETTLEMENT_NAMES = [
+    "vector_12_maker_silent_offer",
+    "vector_13_taker_silent_offer",
+]
 
 # Vectors 9 to 13 (CATs, settlement coins) are reproduced through the SDK
 # once the SDK's Python API supports them; until then this module checks the six XCH payment vectors.
@@ -161,6 +171,7 @@ def test_vectors_file_shape():
     assert VECTORS["address_version"] == shared.SP_ADDRESS_VERSION == 0
     assert [p["name"] for p in VECTORS["payments"]] == XCH_PAYMENT_NAMES + NEW_PAYMENT_NAMES
     assert [p["name"] for p in PAYMENTS] == XCH_PAYMENT_NAMES
+    assert [p["name"] for p in VECTORS["settlement_payments"]] == NEW_SETTLEMENT_NAMES
     assert len(VECTORS["labels"]) == 2
     assert len(VECTORS["addresses"]) == 4
     assert len(VECTORS["address_cases"]) == 16
