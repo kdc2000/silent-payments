@@ -279,6 +279,28 @@ def test_group_outputs_follow_puzzle_announcements_and_not_coin_announcements():
     assert group_outputs(group_of(via_coin), [via_coin, announcer]) == [own_child]
 
 
+def test_group_outputs_keep_every_settlement_coin_making_the_asserted_announcement():
+    """Two XCH settlement coins (one puzzle hash) settle the same notarized
+    payment, so both make the announcement the group asserts. Anyone can
+    fund such a coin: the children of both count, whichever comes last."""
+    from offers import encoded_payment, notarized_payment, settle_xch, settlement_announcement
+
+    coin_a = sender_coin(0, 0xA8)
+    payments = [encoded_payment(P1, 100, None)]
+    settlements = [
+        settle_xch(Coin(bytes([parent]) * 32, SETTLEMENT_PAYMENTS_HASH, 100), [notarized_payment(NONCE, payments)])
+        for parent in (0xB1, 0xB2)
+    ]
+    assertion = [63, settlement_announcement(None, NONCE, payments)]
+    spend_a = standard_spend(coin_a, WALLET_SKS[0], [[51, b"\x92" * 32, 1], assertion])
+    block = [spend_a, *settlements]
+    (group,) = [g for g in scanner.spend_groups(block) if g.coin_ids == [bytes(coin_a.name())]]
+
+    expected = {Coin(coin_a.name(), b"\x92" * 32, 1)} | {Coin(s.coin.name(), P1, 100) for s in settlements}
+    assert set(group_outputs(group, block)) == expected
+    assert set(group_outputs(group, [spend_a, *reversed(settlements)])) == expected
+
+
 # =====================================================================
 # A trade
 # =====================================================================

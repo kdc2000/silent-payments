@@ -132,10 +132,13 @@ def block_wrappers(coin_spends: list[CoinSpend]) -> list[Wrapper]:
 def group_outputs(group: SpendGroup, coin_spends: list[CoinSpend]) -> list[Coin]:
     """The coins that count as a group's outputs for light-wallet cut-through.
 
-    The children of the group's coins, plus the children of any spend of the
-    block whose puzzle announcement (SHA256(puzzle_hash || message)) a coin
-    of the group asserts with ASSERT_PUZZLE_ANNOUNCEMENT, leaving out the
-    group's own spends. The second part ties an offer's payment to the party
+    The children of the group's coins, plus the children of every spend of
+    the block whose puzzle announcement (SHA256(puzzle_hash || message)) a
+    coin of the group asserts with ASSERT_PUZZLE_ANNOUNCEMENT, leaving out
+    the group's own spends. When several spends make the same announcement
+    (two settlement coins paying the same notarized payment, for example),
+    all of them count: anyone can fund such a coin, so keeping only one
+    would let a third party push the party's real payment out of the set. The second part ties an offer's payment to the party
     that asked for it: the payment is created by a settlement coin, and a
     coin of the party's group asserts the settlement coin's puzzle
     announcement (Payments through Settlement Coins). Coin announcements are
@@ -145,12 +148,12 @@ def group_outputs(group: SpendGroup, coin_spends: list[CoinSpend]) -> list[Coin]
     as a light-wallet server would compute it; the normative definition
     belongs to the companion light-wallet CHIP.
     """
-    announced: dict[bytes, CoinSpend] = {}
+    announced: dict[bytes, list[CoinSpend]] = {}
     for coin_spend in coin_spends:
         puzzle_hash = bytes(coin_spend.coin.puzzle_hash)
         for op, args in conditions(coin_spend):
             if op == CREATE_PUZZLE_ANNOUNCEMENT and args and args[0] is not None:
-                announced[hashlib.sha256(puzzle_hash + args[0]).digest()] = coin_spend
+                announced.setdefault(hashlib.sha256(puzzle_hash + args[0]).digest(), []).append(coin_spend)
 
     member_ids = set(group.coin_ids)
     outputs: dict[bytes, Coin] = {}
@@ -160,9 +163,9 @@ def group_outputs(group: SpendGroup, coin_spends: list[CoinSpend]) -> list[Coin]
         for op, args in conditions(member.coin_spend):
             if op != ASSERT_PUZZLE_ANNOUNCEMENT or not args or args[0] not in announced:
                 continue
-            asserted = announced[args[0]]
-            if bytes(asserted.coin.name()) in member_ids:
-                continue
-            for coin in children(asserted):
-                outputs[bytes(coin.name())] = coin
+            for asserted in announced[args[0]]:
+                if bytes(asserted.coin.name()) in member_ids:
+                    continue
+                for coin in children(asserted):
+                    outputs[bytes(coin.name())] = coin
     return list(outputs.values())
