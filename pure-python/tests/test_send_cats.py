@@ -41,7 +41,9 @@ from shared import (
     generate_labeled_spend_pk,
     puzzle_hash_for_pk,
 )
-from tests.common import RECIPIENT_B_SCAN_SK, RECIPIENT_B_SPEND_SK, TEST_MNEMONIC, mock_coinset
+from tests.common import (
+    RECIPIENT_B_SCAN_SK, RECIPIENT_B_SPEND_SK, TEST_MNEMONIC, conditions_puzzle_spend, mock_coinset,
+)
 from tests.test_required_behaviors import (
     SCAN_SK,
     SPEND_PK,
@@ -343,3 +345,27 @@ def test_spend_coin_refuses_a_cat_output(monkeypatch, capsys):
     assert "send_payment.owned_from_detection and send_payment.spend_owned_coins" in out
     assert "Building spend" not in out
     assert pushed == []
+
+
+# =====================================================================
+# check_bundle reports a malformed condition instead of raising
+# =====================================================================
+
+@pytest.mark.parametrize("condition, problem", [
+    ([50, [1], b"message"], "malformed AGG_SIG condition"),
+    ([49, b"\x01" * 48, [1]], "malformed AGG_SIG condition"),
+    ([50, b"\x01" * 48, b"message"], "AGG_SIG key is not a G1 point"),
+    ([50, b"\x80" * 47, b"message"], "AGG_SIG key is not a G1 point"),
+    ([52, [1]], "malformed RESERVE_FEE condition"),
+    ([60, [1]], "malformed announcement condition"),
+    ([62, [1]], "malformed announcement condition"),
+], ids=["agg_sig_me_pair_key", "agg_sig_unsafe_pair_message", "non_point_key", "short_key",
+        "reserve_fee_pair", "coin_announcement_pair", "puzzle_announcement_pair"])
+def test_check_bundle_reports_a_malformed_condition(condition, problem):
+    from chia_rs import G2Element, SpendBundle
+    from check import check_bundle
+
+    spend = conditions_puzzle_spend(b"\xab" * 32, 10, [condition])
+    problems, fee = check_bundle(SpendBundle([spend], G2Element()), TESTNET11_GENESIS)
+    assert f"{bytes(spend.coin.name()).hex()[:12]}: {problem}" in problems
+    assert fee == 10

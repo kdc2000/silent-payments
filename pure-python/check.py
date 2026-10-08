@@ -31,6 +31,8 @@ def check_bundle(
     `agg_sig_data` is the network's AGG_SIG_ME additional data.
     `is_unspent(coin_id)`, when given, says whether a coin exists unspent on
     chain; coins created and spent within the bundle are not asked about.
+    A malformed condition (a non-atom argument, an AGG_SIG key that is not a
+    G1 point) is reported as a problem, never raised.
     """
     problems: list[str] = []
     spent = {bytes(cs.coin.name()): cs for cs in bundle.coin_spends}
@@ -55,10 +57,23 @@ def check_bundle(
             created[bytes(coin.name())] = coin.amount
         for op, args in conds:
             if op in (AGG_SIG_ME, AGG_SIG_UNSAFE) and len(args) >= 2:
-                pks.append(G1Element.from_bytes(args[0]))
+                if args[0] is None or args[1] is None:
+                    problems.append(f"{coin_id.hex()[:12]}: malformed AGG_SIG condition")
+                    continue
+                try:
+                    pk = G1Element.from_bytes(args[0])
+                except (ValueError, TypeError):
+                    problems.append(f"{coin_id.hex()[:12]}: AGG_SIG key is not a G1 point")
+                    continue
+                pks.append(pk)
                 msgs.append(args[1] + (coin_id + agg_sig_data if op == AGG_SIG_ME else b""))
             elif op == RESERVE_FEE and args:
+                if args[0] is None:
+                    problems.append(f"{coin_id.hex()[:12]}: malformed RESERVE_FEE condition")
+                    continue
                 reserved += int.from_bytes(args[0], "big", signed=True)
+            elif op in (CREATE_COIN_ANNOUNCEMENT, CREATE_PUZZLE_ANNOUNCEMENT) and args and args[0] is None:
+                problems.append(f"{coin_id.hex()[:12]}: malformed announcement condition")
             elif op == CREATE_COIN_ANNOUNCEMENT and args:
                 announced.add(hashlib.sha256(coin_id + args[0]).digest())
             elif op == CREATE_PUZZLE_ANNOUNCEMENT and args:
