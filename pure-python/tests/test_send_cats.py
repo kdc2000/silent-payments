@@ -369,3 +369,25 @@ def test_check_bundle_reports_a_malformed_condition(condition, problem):
     problems, fee = check_bundle(SpendBundle([spend], G2Element()), TESTNET11_GENESIS)
     assert f"{bytes(spend.coin.name()).hex()[:12]}: {problem}" in problems
     assert fee == 10
+
+
+# =====================================================================
+# The CLVM integer encoding matches chia_rs
+# =====================================================================
+
+_INT_VALUES = sorted(
+    {v for n in (8, 16, 24, 32, 64) for v in (2**(n - 1) - 1, 2**(n - 1), -2**(n - 1), -2**(n - 1) - 1)}
+    | set(range(-300, 301)) | {-113, 2**64, -2**64}
+)
+
+
+def test_int_atom_and_sexp_match_chia_rs():
+    """int_atom is minimal, including the negative powers of two (-128 is 80,
+    not ff80), so layers.sexp gives chia_rs's serialization and tree hash."""
+    from layers import sexp
+
+    for value in _INT_VALUES:
+        expected = Program.to(value)
+        assert bytes(sexp(value)) == bytes(expected), value
+        assert sexp(value).get_tree_hash() == expected.get_tree_hash(), value
+        assert bytes(Program.to(int_atom(value))) == bytes(expected), value

@@ -110,10 +110,16 @@ def curry_program(mod: Program, *args: "bytes | Program") -> Program:
 
 
 def int_atom(value: int) -> bytes:
-    """A CLVM integer: minimal big-endian two's complement, zero being the empty atom."""
+    """A CLVM integer: minimal big-endian two's complement, zero being the empty atom.
+
+    The length is that of the magnitude bits plus a sign bit: for a negative
+    value the magnitude is ~value (-value - 1), so -128 is 80 and -129 is ff7f,
+    as chia_rs encodes them.
+    """
     if value == 0:
         return b""
-    return value.to_bytes((value.bit_length() + 8) // 8, "big", signed=True)
+    magnitude = value if value > 0 else ~value
+    return value.to_bytes((magnitude.bit_length() + 8) // 8, "big", signed=True)
 
 
 def sexp_bytes(obj) -> bytes:
