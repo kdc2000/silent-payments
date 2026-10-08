@@ -415,29 +415,37 @@ def _coin_from_json(coin: dict) -> Coin:
 
 
 def fetch_block(height: int) -> tuple[list[CoinSpend], list[Coin]]:
-    """Fetch a block's coin spends and its additions created by a coin spend."""
+    """Fetch a block's coin spends and its additions created by a coin spend.
+
+    Every removal's spend is needed: a missing spend can drop the block's
+    wrapper for a CAT (and with it every CAT output of that asset, "Omitted
+    Wrapper Lists") or break a spend group, so the block would be scanned
+    incompletely. A spend that cannot be fetched raises RuntimeError naming
+    the block and the coin; it is never skipped.
+    """
     data = coinset_json("get_additions_and_removals", str(height))
 
     coin_spends = []
     for removal in data.get("removals", []):
         # Reward coins are spends like any other: no removal is skipped here.
         coin = _coin_from_json(removal["coin"])
+        coin_id = bytes(coin.name()).hex()
         try:
-            spend_data = coinset_json(
-                "get_puzzle_and_solution", "0x" + bytes(coin.name()).hex()
-            )
+            spend_data = coinset_json("get_puzzle_and_solution", "0x" + coin_id)
             coin_solution = spend_data.get("coin_solution") or spend_data.get("coin_spend")
             if not coin_solution or "puzzle_reveal" not in coin_solution:
-                continue
+                raise KeyError("no puzzle reveal in the response")
             puzzle = Program.from_bytes(
                 bytes.fromhex(strip_0x(coin_solution["puzzle_reveal"]))
             )
             solution = Program.from_bytes(
                 bytes.fromhex(strip_0x(coin_solution.get("solution", "0x80")))
             )
-        except (RuntimeError, KeyError, ValueError):
-            # Spend data not available; skip
-            continue
+        except (RuntimeError, KeyError, ValueError) as e:
+            raise RuntimeError(
+                f"block {height}: the spend of {coin_id} is unavailable ({e}); "
+                "the block cannot be scanned completely"
+            ) from e
         coin_spends.append(CoinSpend(coin, puzzle, solution))
 
     # Reward coins have no parent spend and cannot be silent payment outputs.

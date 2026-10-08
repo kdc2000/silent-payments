@@ -331,6 +331,30 @@ def test_scanner_cli_reports_a_cat_output_as_a_cat(monkeypatch, capsys):
     assert inner.split()[-1] != puzzle_hash_to_address(coin.puzzle_hash)
 
 
+@pytest.mark.parametrize("response", [{"success": False}, {"success": True, "coin_solution": {}}],
+                         ids=["not_found", "no_puzzle_reveal"])
+def test_process_block_raises_when_a_spend_is_unavailable(response):
+    """A removal whose spend cannot be fetched is never skipped: skipping the
+    CAT spend would drop the block's wrapper and miss its CAT output while
+    reporting "found 0"."""
+    import json
+    from unittest.mock import MagicMock
+
+    blocks, _ = _cat_paid_block()
+    (cat_spend,) = blocks[77]
+    missing = cat_spend.coin.name().hex()
+    serve = mock_coinset(blocks)
+
+    def run(cmd, **kwargs):
+        if "get_puzzle_and_solution" in cmd and cmd[-1].removeprefix("0x") == missing:
+            return MagicMock(returncode=0, stdout=json.dumps(response), stderr="")
+        return serve(cmd, **kwargs)
+
+    with patch("scanner.subprocess.run", side_effect=run):
+        with pytest.raises(RuntimeError, match=f"block 77: the spend of {missing} is unavailable"):
+            scanner.process_block(77, _MNEMONIC_SCAN_SK, _MNEMONIC_SPEND_SK.get_g1())
+
+
 def test_spend_coin_refuses_a_cat_output(monkeypatch, capsys):
     import spend_coin
     blocks, coin = _cat_paid_block()
