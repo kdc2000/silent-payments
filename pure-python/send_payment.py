@@ -22,18 +22,27 @@ Usage:
     python send_payment.py <silent_payment_address> -f keyfile.txt --amount 1000
     python send_payment.py <silent_payment_address> --sage --amount 1000
     python send_payment.py <silent_payment_address> --sage --amount 1000 --fee 50
+
+The script pays XCH. The library section "Sending across assets (Extension
+to CATs)" below builds a payment that spends and pays XCH, CATs and
+revocable CATs from one spend group (build_send).
 """
 
 import sys
 import argparse
+from dataclasses import dataclass
 
-from chia_rs import G1Element, PrivateKey, Coin, CoinSpend, SpendBundle, AugSchemeMPL, Program
+from chia_rs import G1Element, G2Element, PrivateKey, Coin, CoinSpend, SpendBundle, AugSchemeMPL, Program
 import json
 import subprocess
 
+from layers import (
+    MAX_COST, Wrapper, _match_cat, cat_puzzle, list_items, revocation_puzzle, sexp, wrap_puzzle_hash,
+)
 from shared import (
     mnemonic_to_master_sk, master_sk_to_wallet_sk,
     calculate_synthetic_secret_key,
+    derive_onetime_sk_full,
     derive_silent_payment_outputs,
     puzzle_for_pk, puzzle_hash_for_pk, puzzle_hash_to_address,
     decode_silent_payment_address,
@@ -163,6 +172,310 @@ def build_silent_payment_spend(
         sigs.append(sig)
 
     return SpendBundle(coin_spends, AugSchemeMPL.aggregate(sigs)), outputs
+
+
+# --- Sending across assets (Extension to CATs) ---
+#
+# A library for a payment that spends, and pays, XCH and CATs together. All
+# coins given to build_send form ONE spend group: one ASSERT_CONCURRENT_SPEND
+# cycle over every coin, whatever its asset, one key sum, one k counter per
+# recipient scan key across assets. An output in an asset is created by a
+# coin of that asset in the group. Pure functions: nothing is fetched or
+# submitted. The command-line script above stays XCH-only.
+
+ASSERT_CONCURRENT_SPEND = 64
+CREATE_COIN = 51
+RESERVE_FEE = 52
+
+
+@dataclass(frozen=True)
+class LineageProof:
+    """What a CAT coin proves about its parent: (parent's parent ID, parent's
+    inner puzzle hash, parent's amount), as the cat_v2 layer takes it."""
+
+    parent_parent_id: bytes
+    parent_inner_puzzle_hash: bytes
+    parent_amount: int
+
+    def to_list(self) -> list:
+        return [self.parent_parent_id, self.parent_inner_puzzle_hash, self.parent_amount]
+
+
+@dataclass(frozen=True)
+class OwnedCoin:
+    """A coin the sender can spend: a standard-puzzle coin, bare (XCH) or under
+    a wrapper (a CAT or a revocable CAT)."""
+
+    coin: Coin
+    wallet_sk: PrivateKey  # the standard puzzle is puzzle_for_pk(wallet_sk.get_g1())
+    wrapper: Wrapper | None = None
+    lineage: LineageProof | None = None  # required for a CAT
+
+    @property
+    def coin_id(self) -> bytes:
+        return bytes(self.coin.name())
+
+    @property
+    def p2_puzzle(self) -> Program:
+        return puzzle_for_pk(self.wallet_sk.get_g1())
+
+    @property
+    def synthetic_sk(self) -> PrivateKey:
+        return calculate_synthetic_secret_key(self.wallet_sk)
+
+
+@dataclass(frozen=True)
+class Payment:
+    """One output: (B_scan, B_m) from the recipient's address, an amount, and
+    the asset W it is paid in (None pays XCH)."""
+
+    scan_pk: G1Element
+    spend_pk: G1Element
+    amount: int
+    wrapper: Wrapper | None = None
+
+
+def lineage_for_child(parent: CoinSpend) -> LineageProof:
+    """The lineage proof that a child of the CAT spend `parent` uses."""
+    matched = _match_cat(parent.puzzle_reveal)
+    if matched is None:
+        raise ValueError("the parent is not a CAT")
+    _, inner = matched
+    return LineageProof(bytes(parent.coin.parent_coin_info), bytes(inner.get_tree_hash()), parent.coin.amount)
+
+
+def owned_from_detection(detection: dict, coin_spends: list[CoinSpend], spend_sk: PrivateKey) -> OwnedCoin:
+    """What the recipient needs to spend a detected coin, XCH or CAT.
+
+    `detection` is a detection of scanner.scan_block (coin, spend_tweak,
+    wrapper). The one-time key is (b_spend + spend_tweak) mod r, the only
+    step that needs the spend secret key. A CAT coin also needs its lineage,
+    read from the spend of its parent in the block that created it
+    (`coin_spends`).
+    """
+    onetime_sk = derive_onetime_sk_full(spend_sk, detection["spend_tweak"])
+    lineage = None
+    if detection["wrapper"] is not None:
+        parent_id = bytes(detection["coin"].parent_coin_info)
+        parent = next(cs for cs in coin_spends if bytes(cs.coin.name()) == parent_id)
+        lineage = lineage_for_child(parent)
+    return OwnedCoin(detection["coin"], onetime_sk, detection["wrapper"], lineage)
+
+
+def standard_solution(conditions: list) -> tuple[Program, Program]:
+    """(delegated puzzle, solution) for the standard puzzle's delegated-puzzle path."""
+    delegated_puzzle = sexp((1, conditions))
+    solution = sexp([[], delegated_puzzle, []])
+    return delegated_puzzle, solution
+
+
+def sign_standard(synthetic_sk: PrivateKey, delegated_puzzle: Program, coin_id: bytes, agg_sig_data: bytes) -> G2Element:
+    """The AGG_SIG_ME signature of the standard puzzle: over message || coin_id || additional data."""
+    return AugSchemeMPL.sign(synthetic_sk, bytes(delegated_puzzle.get_tree_hash()) + coin_id + agg_sig_data)
+
+
+@dataclass(frozen=True)
+class CatSpend:
+    """One CAT coin to spend: its inner puzzle (what the CAT layer wraps) and that puzzle's solution."""
+
+    coin: Coin
+    asset_id: bytes
+    inner_puzzle: Program
+    inner_solution: Program
+    lineage: LineageProof | None  # None only for a coin whose parent is not a CAT
+
+
+def _created_total(inner_puzzle: Program, inner_solution: Program) -> int:
+    """Sum of the amounts the inner puzzle creates (the CAT layer's -113 marker is not an output)."""
+    _, output = inner_puzzle.run_rust(MAX_COST, 0, inner_solution)
+    total = 0
+    for cond in list_items(output):
+        items = list_items(cond)
+        if len(items) >= 3 and items[0].atom is not None and bytes(items[0].atom) == bytes([CREATE_COIN]):
+            amount = int.from_bytes(bytes(items[2].atom), "big", signed=True)
+            if amount != -113:
+                total += amount
+    return total
+
+
+def cat_ring(spends: list[CatSpend]) -> list[CoinSpend]:
+    """Coin spends for CAT coins of ONE asset, linked in the ring the CAT layer requires.
+
+    Follows the ring and subtotal convention of chia-blockchain's CAT wallet
+    (unsigned_spend_bundle_for_spendable_cats): each coin's delta is its
+    amount minus what it creates, the deltas sum to zero, the subtotals are
+    the running sums of the deltas shifted so that the smallest is zero, and
+    each solution names the previous and the next coin of the ring.
+    """
+    if len({s.asset_id for s in spends}) != 1:
+        raise ValueError("a CAT ring holds coins of one asset")
+    deltas = [s.coin.amount - _created_total(s.inner_puzzle, s.inner_solution) for s in spends]
+    if sum(deltas) != 0:
+        raise ValueError("CAT input and output amounts do not match")
+    subtotals, running = [], 0
+    for delta in deltas:
+        subtotals.append(running)
+        running += delta
+    offset = min(subtotals)
+    subtotals = [s - offset for s in subtotals]
+
+    n = len(spends)
+    coin_spends = []
+    for i, s in enumerate(spends):
+        prev_coin = spends[(i - 1) % n].coin
+        nxt = spends[(i + 1) % n]
+        solution = sexp([
+            s.inner_solution,
+            s.lineage.to_list() if s.lineage is not None else [],
+            bytes(prev_coin.name()),
+            [bytes(s.coin.parent_coin_info), bytes(s.coin.puzzle_hash), s.coin.amount],
+            [bytes(nxt.coin.parent_coin_info), bytes(nxt.inner_puzzle.get_tree_hash()), nxt.coin.amount],
+            subtotals[i],
+            0,
+        ])
+        coin_spends.append(CoinSpend(s.coin, cat_puzzle(s.asset_id, s.inner_puzzle), solution))
+    return coin_spends
+
+
+def owned_cat_spend(owned: OwnedCoin, p2_solution: Program) -> CatSpend:
+    """The CatSpend of an owned CAT coin whose standard puzzle is solved by `p2_solution`."""
+    if owned.wrapper is None:
+        raise ValueError("an XCH coin is not a CAT spend")
+    p2_puzzle = owned.p2_puzzle
+    if owned.wrapper.hidden_puzzle_hash is None:
+        return CatSpend(owned.coin, owned.wrapper.asset_id, p2_puzzle, p2_solution, owned.lineage)
+    # Revocable CAT: the revocation layer holds the standard puzzle's hash and
+    # takes the puzzle itself in its solution (hidden_flag nil: the holder's path).
+    layer = revocation_puzzle(owned.wrapper.hidden_puzzle_hash, bytes(p2_puzzle.get_tree_hash()))
+    return CatSpend(owned.coin, owned.wrapper.asset_id, layer, sexp([[], p2_puzzle, p2_solution]), owned.lineage)
+
+
+def spend_owned_coins(
+    coins: list[OwnedCoin],
+    conditions: dict[bytes, list],
+    agg_sig_data: bytes,
+) -> SpendBundle:
+    """Spend `coins`, each outputting `conditions[coin_id]` from its standard
+    puzzle, signed. CAT coins are ringed per asset (cat_ring)."""
+    for owned in coins:
+        expected = wrap_puzzle_hash(owned.wrapper, bytes(owned.p2_puzzle.get_tree_hash()))
+        if expected != bytes(owned.coin.puzzle_hash):
+            raise ValueError(f"coin {owned.coin_id.hex()} is not a standard-puzzle coin of the given key and wrapper")
+        if owned.wrapper is not None and owned.lineage is None:
+            raise ValueError(f"CAT coin {owned.coin_id.hex()} needs a lineage proof")
+
+    coin_spends: list[CoinSpend] = []
+    signatures = []
+    by_asset: dict[bytes, list[CatSpend]] = {}
+    for owned in coins:
+        delegated_puzzle, solution = standard_solution(conditions.get(owned.coin_id, []))
+        signatures.append(sign_standard(owned.synthetic_sk, delegated_puzzle, owned.coin_id, agg_sig_data))
+        if owned.wrapper is None:
+            coin_spends.append(CoinSpend(owned.coin, owned.p2_puzzle, solution))
+        else:
+            by_asset.setdefault(owned.wrapper.asset_id, []).append(owned_cat_spend(owned, solution))
+    for spends in by_asset.values():
+        coin_spends.extend(cat_ring(spends))
+    return SpendBundle(coin_spends, AugSchemeMPL.aggregate(signatures))
+
+
+def concurrent_spend_cycle(coins: list[OwnedCoin]) -> dict[bytes, list]:
+    """One ASSERT_CONCURRENT_SPEND cycle over all coins: coin i names coin (i - 1) mod n.
+
+    The single cycle "Inputs for Shared Secret Derivation" requires of a
+    sender, over exactly the coins whose keys are summed, whatever their
+    asset ("Spend Groups across Assets"). A group of one coin has none.
+    """
+    conditions: dict[bytes, list] = {c.coin_id: [] for c in coins}
+    if len(coins) >= 2:
+        for i, coin in enumerate(coins):
+            conditions[coin.coin_id].append([ASSERT_CONCURRENT_SPEND, coins[i - 1].coin_id])
+    return conditions
+
+
+def build_send(
+    coins: list[OwnedCoin],
+    payments: list[Payment],
+    change_puzzle_hash: bytes,
+    fee: int = 0,
+    *,
+    agg_sig_data: bytes,
+) -> tuple[SpendBundle, list[dict]]:
+    """Procedure SendSilentPayment ("Sending") with the changes of Changes to
+    the Procedures (Extension to CATs), building the transaction from exactly
+    `coins`, which form one spend group.
+
+    - One key sum and one k counter across assets: the derivation runs once
+      over every coin of the group (one synthetic secret key and one coin ID
+      per coin, whatever its asset) and every payment, so outputs to one scan
+      key get k = 0, 1, ... in payment order, also in different assets.
+    - Each output is created by a coin of its asset in the group: an XCH
+      output is CREATE_COIN(p, amount) with no memo; a CAT output is
+      CREATE_COIN(p, amount, (p)) from a CAT coin of that wrapper, hinted with
+      the bare one-time puzzle hash, which the layers wrap to wrap(W, p)
+      ("Outputs in CATs").
+    - Fails (ValueError) with no coins, for a payment in an asset no coin of
+      the group holds ("an output must be created by a coin of the same asset
+      in the spend group"), and for a fee without an XCH coin.
+
+    The remainder of each asset goes to `change_puzzle_hash` (a standard
+    puzzle hash; for a CAT it is the inner puzzle hash, hinted). The fee comes
+    out of the XCH.
+
+    Returns (spend_bundle, outputs): outputs are those of
+    shared.derive_silent_payment_outputs in payment order, each with the
+    additional keys wrapper and wrapped_puzzle_hash (wrap(W, puzzle_hash),
+    the puzzle hash of the coin created).
+    """
+    if not coins:
+        raise ValueError("a spend group has at least one coin")
+    by_wrapper: dict[Wrapper | None, list[OwnedCoin]] = {}
+    for owned in coins:
+        by_wrapper.setdefault(owned.wrapper, []).append(owned)
+    for payment in payments:
+        if payment.wrapper not in by_wrapper:
+            raise ValueError("an output must be created by a coin of the same asset in the spend group")
+    if fee and None not in by_wrapper:
+        raise ValueError("a fee needs an XCH coin in the group")
+
+    # One synthetic secret key and one coin ID per coin of the group, of every asset.
+    outputs = derive_silent_payment_outputs(
+        [c.synthetic_sk for c in coins], [c.coin_id for c in coins],
+        [(p.scan_pk, p.spend_pk) for p in payments],
+    )
+    for output, payment in zip(outputs, payments):
+        output["wrapper"] = payment.wrapper
+        output["wrapped_puzzle_hash"] = wrap_puzzle_hash(payment.wrapper, output["puzzle_hash"])
+
+    conditions = concurrent_spend_cycle(coins)
+    for wrapper, owned_coins in by_wrapper.items():
+        first = conditions[owned_coins[0].coin_id]
+        spent = sum(c.coin.amount for c in owned_coins)
+        paid = 0
+        for output, payment in zip(outputs, payments):
+            if payment.wrapper != wrapper:
+                continue
+            paid += payment.amount
+            p2_puzzle_hash = output["puzzle_hash"]
+            if wrapper is None:
+                first.append([CREATE_COIN, p2_puzzle_hash, payment.amount])
+            else:
+                # The standard puzzle names the one-time puzzle hash; the layers
+                # around it (the revocation layer, if any, then the CAT layer)
+                # wrap it. The hint is the one-time puzzle hash.
+                first.append([CREATE_COIN, p2_puzzle_hash, payment.amount, [p2_puzzle_hash]])
+        change = spent - paid - (fee if wrapper is None else 0)
+        if change < 0:
+            raise ValueError("insufficient funds")
+        if change > 0:
+            if wrapper is None:
+                first.append([CREATE_COIN, change_puzzle_hash, change])
+            else:
+                first.append([CREATE_COIN, change_puzzle_hash, change, [change_puzzle_hash]])
+        if wrapper is None and fee > 0:
+            first.append([RESERVE_FEE, fee])
+
+    return spend_owned_coins(coins, conditions, agg_sig_data), outputs
 
 
 parser = argparse.ArgumentParser(description="Send a silent payment (or derive its one-time address)")

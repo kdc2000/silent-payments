@@ -8,7 +8,8 @@ Given a coin ID and the recipient's scanning keys, this program:
    forms the block's spend groups (every standard-puzzle spend on its own,
    plus every ASSERT_CONCURRENT_SPEND cycle), performs scanner-side ECDH
    with each, and derives the candidate one-time puzzle hashes
-3. Reports whether the coin is one of the detected outputs
+3. Reports whether the coin is one of the detected outputs, and its asset
+   (XCH, or a CAT's asset ID; see the CHIP's Extension to CATs)
 
 Only the scan SECRET key and the spend PUBLIC key are needed, so the check
 can be run watch-only. No secret key is printed: a match is reported with
@@ -35,6 +36,17 @@ parser.add_argument("--scan-key", help="Scan SECRET key hex (watch-only mode, wi
 parser.add_argument("--spend-pubkey", help="Spend PUBLIC key hex (watch-only mode, with --scan-key)")
 parser.add_argument("--labels", help="Comma-separated label indices to check (e.g., 1,2,3). "
                                      "The change label 0 is always checked.")
+
+
+def asset_description(wrapper: dict | None) -> str:
+    """The asset of a detection: "XCH", or the CAT's asset ID in hex, with the
+    hidden puzzle hash of a revocable CAT."""
+    if wrapper is None:
+        return "XCH"
+    text = wrapper["asset_id"]
+    if wrapper["hidden_puzzle_hash"] is not None:
+        text += f" (revocable, hidden puzzle hash {wrapper['hidden_puzzle_hash']})"
+    return text
 
 
 def main():
@@ -81,6 +93,7 @@ def main():
     print(f"Inputs in spend group: {detection['inputs']}")
     print(f"Output index (k):      {detection['k']}")
     print(f"Label:                 {label_str}")
+    print(f"Asset:                 {asset_description(detection['wrapper'])}")
     print(f"Spend tweak:           {detection['spend_tweak']}")
     print()
     print("The one-time secret key is (spend secret key + spend tweak) mod r.")

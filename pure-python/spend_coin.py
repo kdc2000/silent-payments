@@ -12,6 +12,10 @@ the recipient's standard wallet address (m/12381/8444/2/0).
 A spend tweak reported by a watch-only scanner (scanner.py, scan_coin.py)
 can be passed with --tweak; the scan is then skipped.
 
+The script spends XCH outputs. A detected CAT output is reported and not
+spent; spend it with send_payment.owned_from_detection and
+send_payment.spend_owned_coins.
+
 Usage:
     python spend_coin.py <coin_id_hex> -f keyfile.txt
     python spend_coin.py <coin_id_hex> [recipient_mnemonic]
@@ -141,6 +145,13 @@ def main():
         coin_record, detection = detect_coin(coin_id, scan_sk, spend_pk, label_map)
         if detection is None:
             print("NO MATCH. This coin does not belong to you.")
+            sys.exit(1)
+        if detection["wrapper"] is not None:
+            print(
+                f"This coin is a CAT output (asset {detection['wrapper']['asset_id']}). "
+                "spend_coin.py spends XCH outputs; spend a CAT output with "
+                "send_payment.owned_from_detection and send_payment.spend_owned_coins."
+            )
             sys.exit(1)
         spend_tweak = int(detection["spend_tweak"], 16)
         mode = "single-input" if detection["inputs"] == 1 else f"multi-input ({detection['inputs']} coins)"
