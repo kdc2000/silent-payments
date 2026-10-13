@@ -26,3 +26,4 @@ path = "src/bin/sp_client.rs"
 
 [dev-dependencies]
 tempfile = "3"
+chia-protocol = "0.41"

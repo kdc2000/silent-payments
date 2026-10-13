@@ -4,7 +4,8 @@ use crate::tweak_index::TweakIndex;
 /// Prune blocks from the tweak index whose outputs are ALL spent on-chain.
 ///
 /// Blocks with no outputs (empty blocks) are also pruned since they contain
-/// no unspent coins. Returns the count of pruned blocks.
+/// no unspent coins. A block whose stored output IDs cannot be read is
+/// logged and kept. Returns the count of pruned blocks.
 ///
 /// Batches coin_id lookups per block (not across blocks) since
 /// `check_coins_spent` already batches internally in chunks of 500.
@@ -16,7 +17,15 @@ pub fn prune_spent_blocks(
     let mut pruned = 0u32;
 
     for height in heights {
-        let coin_ids = index.get_block_coin_ids(height)?;
+        // A block whose output IDs cannot be read is kept: whether its
+        // outputs are spent is unknown. The other blocks are still pruned.
+        let coin_ids = match index.get_block_coin_ids(height) {
+            Ok(coin_ids) => coin_ids,
+            Err(e) => {
+                tracing::error!("Keeping block {} (cannot read its outputs): {}", height, e);
+                continue;
+            }
+        };
 
         if coin_ids.is_empty() {
             // No outputs = no reason to keep tweak data
@@ -96,6 +105,7 @@ mod tests {
             a_sum: PublicKey::default(),
             tweak_point: Some(PublicKey::default()),
             coin_ids: coin_ids.iter().map(|c| (*c).into()).collect(),
+            ..Default::default()
         };
 
         GroupedBlock {
@@ -103,6 +113,7 @@ mod tests {
             header_hash,
             groups: vec![tweak_group],
             outputs,
+            ..Default::default()
         }
     }
 
@@ -114,6 +125,7 @@ mod tests {
             header_hash,
             groups: vec![],
             outputs: vec![],
+            ..Default::default()
         }
     }
 
@@ -328,5 +340,30 @@ mod tests {
 
         let heights = index.get_indexed_heights().unwrap();
         assert_eq!(heights, vec![100]);
+    }
+
+    // --- wrapper lists are pruned with their block ---
+
+    #[test]
+    fn test_pruning_removes_block_wrappers() {
+        use sp_common::Wrapper;
+        let mut index = TweakIndex::open_in_memory().unwrap();
+        let coins = [[0xAAu8; 32], [0xBBu8; 32], [0xCCu8; 32]];
+        // Block at height 100 * n carries the wrapper list [cat([n; 32])].
+        for (n, coin) in (1u8..=3).zip(coins) {
+            let mut block = make_block_with_outputs(100 * u32::from(n), &[coin]);
+            block.wrappers = vec![Wrapper::cat([n; 32])];
+            index.store_block(&block).unwrap();
+        }
+
+        assert_eq!(prune_below_height(&mut index, 200).unwrap(), 1);
+        assert!(index.get_block_wrappers(100).unwrap().is_empty());
+        assert_eq!(index.get_block_wrappers(200).unwrap(), vec![Wrapper::cat([2; 32])]);
+
+        // Block 200's only output is spent, block 300's is not.
+        let chia_reader = setup_mock_chia_reader(&[(coins[1], 500), (coins[2], 0)]);
+        assert_eq!(prune_spent_blocks(&mut index, &chia_reader).unwrap(), 1);
+        assert!(index.get_block_wrappers(200).unwrap().is_empty());
+        assert_eq!(index.get_block_wrappers(300).unwrap(), vec![Wrapper::cat([3; 32])]);
     }
 }

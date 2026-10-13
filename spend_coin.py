@@ -23,6 +23,10 @@ Given the recipient's mnemonic and a coin ID, this program:
    (default) or Sage (--sage), surfacing a node success:false response (a
    rejected bundle is "submitted" yet never block-included).
 
+The script spends XCH outputs. A detected output in a CAT (its record carries a
+wrapper) is reported with its asset and refused (exit 1) before any key is
+derived: the XCH spend builder cannot spend a CAT coin (refuse_cat_output).
+
 This script is single-input-only BY DESIGN: it feeds a one-element block (the
 SPENT parent CoinSpend + the target coin) with the NON-aggregated sender key, so
 it CANNOT detect a multi-input-only coin — that is scanner.py's domain (out of
@@ -70,6 +74,25 @@ parser.add_argument("--sage-key", help="Path to Sage TLS client key")
 def _strip(h: str) -> str:
     """Strip a leading ``0x`` from a coinset hex field."""
     return h[2:] if h.startswith("0x") else h
+
+
+def refuse_cat_output(record):
+    """Exit 1 when a detection record is an output in a CAT; return otherwise.
+
+    ``record`` is an ``sdk_adapter.detections_to_records`` dict. spend_coin.py
+    spends XCH outputs only: its builder (``sdk_adapter.build_spend_to_address``)
+    makes a bare standard spend, which is not how a CAT coin is spent. Called
+    before the one-time key is derived, so a CAT detection never gets that far.
+    """
+    if record["wrapper"] is None:
+        return None
+    print("MATCH! This coin belongs to you, but it is a silent payment output in a CAT.")
+    print(f"Asset:                {shared.asset_description(record['wrapper'])}")
+    print(
+        "Spending CAT outputs is not implemented in spend_coin.py (it spends XCH "
+        "outputs only); nothing was built or sent."
+    )
+    sys.exit(1)
 
 
 def main():
@@ -148,6 +171,10 @@ def main():
     if match is None:
         print("NO MATCH. This coin does not belong to you.")
         sys.exit(1)
+
+    # A CAT output cannot be spent by the XCH builder: refuse it before any key
+    # is derived.
+    refuse_cat_output(sdk_adapter.detections_to_records([match])[0])
 
     print("MATCH! This coin belongs to you. Building spend...")
     print(f"One-time puzzle hash: {bytes(match.puzzle_hash).hex()}")

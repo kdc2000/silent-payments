@@ -4,8 +4,8 @@
   CAT, the notarized payment (nonce . payments) and the announcement
   SHA256(wrap(W, SETTLEMENT_PAYMENTS_HASH) || tree_hash(notarized)), pinned
   to the values cross-checked against chia-blockchain's maker and taker in
-  Phase 12 (round 5); the (p, amount) encoding of an XCH payment is the
-  failing control.
+  tests/sim/test_vectors_vs_chia.py; the (p, amount) encoding of an XCH
+  payment is the failing control.
 - DeriveSettlementOutputs: one k sequence over all of a party's entries,
   one announcement per asset over all of its requested payments in that
   asset, and the outputs its own group creates.
@@ -173,7 +173,7 @@ def test_a_non_settled_entry_in_an_asset_the_group_does_not_hold_fails():
 
 
 def test_two_requested_payments_in_one_asset_give_one_assertion_over_both():
-    """REF-04 adjacency: settled entries in recipients order, then
+    """Adjacency in the notarized payment: settled entries in recipients order, then
     other_payments in list order, in one notarized payment per asset."""
     from offers import derive_settlement_outputs, settlement_announcement
 
@@ -222,7 +222,7 @@ def test_assertions_are_one_per_asset_in_order_of_first_appearance():
 
 
 def test_no_settled_entry_and_no_other_payment():
-    """REF-04 empty edge: no settlement output, no assertion, every entry in group_outputs."""
+    """The empty edge: no settlement output, no assertion, every entry in group_outputs."""
     from offers import derive_settlement_outputs
 
     sks, ids = _maker_group()

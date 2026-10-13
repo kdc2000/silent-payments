@@ -13,7 +13,7 @@ use sp_service::live_sync::{LiveSync, RpcConfig};
 use sp_service::pruning::{prune_below_height, prune_spent_blocks};
 use sp_service::tweak_index::{build_gcs_filter, TweakIndex};
 use sp_service::ws::messages::ServerMessage;
-use sp_service::ws::{create_router, AppState};
+use sp_service::ws::{block_data_message, create_router, AppState};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -37,14 +37,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Open tweak index database
     let tweak_index = TweakIndex::open(&config.index_db_path)?;
-    let mut last_height = tweak_index.get_last_indexed_height()?;
-    if last_height == 0 {
-        if let Some(start) = config.start_height {
-            tweak_index.set_last_indexed_height(start)?;
-            last_height = start;
+    // An index position that cannot be read (or set) is fatal: the indexer
+    // must never guess where to continue (see TweakIndex::heights_to_index).
+    let position_error = |e: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
+        let message = format!(
+            "cannot read or set the index position (last_indexed_height) of {}: {e}",
+            config.index_db_path.display()
+        );
+        tracing::error!("{}", message);
+        message.into()
+    };
+    if let Some(start) = config.start_height {
+        if tweak_index.apply_start_height(start).map_err(position_error)? {
             tracing::info!("Starting index from block {} (--start-height)", start);
         }
     }
+    let last_height = tweak_index
+        .get_last_indexed_height()
+        .map_err(position_error)?;
     tracing::info!("Tweak index at height {}", last_height);
 
     // Open Chia DB for coin_record queries (UTXO-aware mode)
@@ -167,15 +177,30 @@ async fn run_indexer(
     loop {
         tokio::time::sleep(live_sync.poll_interval()).await;
 
+        let known_before = live_sync.last_known_height();
         if let Some(peak) = live_sync.check_for_new_blocks().await {
-            let last_indexed = state
+            let position = state
                 .tweak_index
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get_last_indexed_height()
-                .unwrap_or(0);
+                .heights_to_index(peak);
+            let heights = match position {
+                Ok(heights) => heights,
+                Err(e) => {
+                    // Never index from a guessed position. Nothing is
+                    // indexed or pruned this poll and the stored position is
+                    // left as it is; forgetting the new peak makes the next
+                    // poll try again.
+                    tracing::error!(
+                        "Cannot read the index position, not indexing this poll: {}",
+                        e
+                    );
+                    live_sync.set_last_known_height(known_before);
+                    continue;
+                }
+            };
 
-            'block_loop: for height in (last_indexed + 1)..=peak {
+            'block_loop: for height in heights {
                 // Read block from Chia DB
                 let (header_hash, block) = match chia_reader.read_block(height) {
                     Ok(Some((hh, blk))) => (hh, blk),
@@ -234,16 +259,22 @@ async fn run_indexer(
                     }
                 }
 
-                // Broadcast block data to subscribed WebSocket clients
-                let tweaks_data = state
-                    .tweak_index
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_block_tweaks(height);
+                // Broadcast block data to subscribed WebSocket clients, built
+                // like every handler response (wrapper list included).
+                let block_msg = {
+                    let index = state.tweak_index.lock().unwrap_or_else(|e| e.into_inner());
+                    index.get_block_tweaks(height).and_then(|data| {
+                        data.map(|data| block_data_message(&index, height, data))
+                            .transpose()
+                    })
+                };
 
-                if let Ok(Some((tweaks, outputs))) = tweaks_data {
-                    let msg = ServerMessage::from_block_tweaks(height, &tweaks, &outputs);
-                    let _ = block_tx.send(msg);
+                match block_msg {
+                    Ok(Some(msg)) => {
+                        let _ = block_tx.send(msg);
+                    }
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("Block {} not pushed: {}", height, e),
                 }
 
                 // Update tip height after each block

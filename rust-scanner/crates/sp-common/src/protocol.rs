@@ -11,6 +11,7 @@ use crate::ecdh::{
     compute_shared_secret_sender,
 };
 use crate::puzzle::puzzle_hash_for_pk;
+use crate::wrapper::Wrapper;
 
 /// Derive the output tweak t_k for output index k.
 ///
@@ -150,10 +151,16 @@ pub struct DetectedOutput {
     pub tweak: ScalarField,
     /// Label index m if detected via label, None for unlabeled.
     pub label: Option<u32>,
-    /// The matching puzzle hash.
+    /// The BARE one-time puzzle hash: the standard puzzle hash of
+    /// `onetime_pk`. The matching coin's own puzzle hash is
+    /// `wrap(wrapper, puzzle_hash)` (see [`crate::wrapper::wrap`]).
     pub puzzle_hash: [u8; 32],
     /// The one-time public key.
     pub onetime_pk: PublicKey,
+    /// The wrapper under which the coin matched: `None` for a coin created
+    /// bare (XCH), `Some(W)` for a CAT coin (CHIP-0057 "Matching Outputs under
+    /// Wrappers").
+    pub wrapper: Option<Wrapper>,
     /// Position of the matching output coin in the list that was scanned.
     ///
     /// Several output coins can carry the same puzzle hash; each of them gets
@@ -194,6 +201,78 @@ impl OutputIndex {
             .get(puzzle_hash)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+}
+
+/// A bound on the work of a scan, in work units, for a scanner that takes
+/// its input from a party it does not trust (a tweak-point server).
+///
+/// The scan is charged as it runs, inside the k loop: each candidate puzzle
+/// hash it tests (the unlabeled candidate of each k, and each label candidate
+/// tried at that k) costs one unit for computing the candidate plus one unit
+/// per wrapper it is wrapped under, `1 + wrappers` in all. A scan with no
+/// wrappers is therefore not free, and every k a scan reaches is paid for,
+/// however many outputs match. The charge for a candidate is made before the
+/// candidate is computed, so the work done never exceeds the budget by more
+/// than the candidate that was refused. This is a policy of the scanner, not
+/// part of CHIP-0057: an unbudgeted scan (for example
+/// [`scan_tweak_point_wrapped`]) runs the k loop of the CHIP unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkBudget {
+    remaining: u64,
+}
+
+impl WorkBudget {
+    /// A budget of `units` work units.
+    pub fn new(units: u64) -> Self {
+        Self { remaining: units }
+    }
+
+    /// The units not yet spent.
+    pub fn remaining(&self) -> u64 {
+        self.remaining
+    }
+
+    /// Charge one candidate tested under `wrappers` wrappers at output index
+    /// `k`: `1 + wrappers` units. When they do not fit, nothing is charged and
+    /// the scan must stop.
+    fn charge_candidate(&mut self, wrappers: usize, k: u32) -> Result<(), OverBudget> {
+        let cost = (wrappers as u64).saturating_add(1);
+        match self.remaining.checked_sub(cost) {
+            Some(rest) => {
+                self.remaining = rest;
+                Ok(())
+            }
+            None => Err(OverBudget { k }),
+        }
+    }
+}
+
+/// A budgeted scan ran out of its [`WorkBudget`] at output index `k`. The
+/// scan stopped there and returns no detections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverBudget {
+    /// The output index at which the next candidate did not fit.
+    pub k: u32,
+}
+
+impl std::fmt::Display for OverBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the scan ran out of its work budget at k = {}", self.k)
+    }
+}
+
+impl std::error::Error for OverBudget {}
+
+/// Charge a candidate to `budget`, if there is one.
+fn charge_candidate(
+    budget: &mut Option<&mut WorkBudget>,
+    wrappers: usize,
+    k: u32,
+) -> Result<(), OverBudget> {
+    match budget {
+        Some(budget) => budget.charge_candidate(wrappers, k),
+        None => Ok(()),
     }
 }
 
@@ -353,6 +432,31 @@ pub fn scan_for_silent_payments(
     output_puzzle_hashes: &[[u8; 32]],
     labels: Option<&HashMap<[u8; 48], u32>>,
 ) -> Vec<DetectedOutput> {
+    scan_for_silent_payments_wrapped(
+        scan_sk,
+        spend_pk,
+        sender_pk,
+        coin_ids,
+        output_puzzle_hashes,
+        &[],
+        labels,
+    )
+}
+
+/// [`scan_for_silent_payments`] with the block's wrapper list (CHIP-0057
+/// "Changes to the Procedures", ScanForSilentPayment).
+///
+/// Each candidate is tested bare and under every wrapper of `wrappers`; with
+/// an empty list this is exactly [`scan_for_silent_payments`].
+pub fn scan_for_silent_payments_wrapped(
+    scan_sk: &SecretKey,
+    spend_pk: &PublicKey,
+    sender_pk: &PublicKey,
+    coin_ids: &[&[u8; 32]],
+    output_puzzle_hashes: &[[u8; 32]],
+    wrappers: &[Wrapper],
+    labels: Option<&HashMap<[u8; 48], u32>>,
+) -> Vec<DetectedOutput> {
     // Zero-sum guard: never hash, and never multiply by, the identity.
     if sender_pk.is_inf() || coin_ids.is_empty() {
         return Vec::new();
@@ -364,6 +468,7 @@ pub fn scan_for_silent_payments(
         sender_pk,
         &input_hash,
         &OutputIndex::new(output_puzzle_hashes),
+        wrappers,
         &sorted_labels(labels),
     )
 }
@@ -375,13 +480,14 @@ fn scan_group_with_input_hash(
     sender_pk: &PublicKey,
     input_hash: &ScalarField,
     outputs: &OutputIndex,
+    wrappers: &[Wrapper],
     labels: &[(u32, PublicKey)],
 ) -> Vec<DetectedOutput> {
     if sender_pk.is_inf() || input_hash.is_zero() || outputs.is_empty() {
         return Vec::new();
     }
     let shared_secret = compute_shared_secret_scanner(scan_sk, sender_pk, input_hash);
-    scan_shared_secret(&shared_secret, spend_pk, outputs, labels)
+    scan_shared_secret_wrapped(&shared_secret, spend_pk, outputs, wrappers, labels)
 }
 
 /// Scan one spend group given its tweak point `T = input_hash · A_sum`
@@ -398,11 +504,60 @@ pub fn scan_tweak_point(
     outputs: &OutputIndex,
     labels: &[(u32, PublicKey)],
 ) -> Vec<DetectedOutput> {
+    scan_tweak_point_wrapped(scan_sk, spend_pk, tweak_point, outputs, &[], labels)
+}
+
+/// [`scan_tweak_point`] with the block's wrapper list.
+///
+/// CHIP-0057 "Changes to the Procedures", Tweak points: a scanner working
+/// from tweak points also needs the block's wrapper list, which tweak points
+/// do not carry, and tests each candidate puzzle hash bare and under each
+/// wrapper of the list. With an empty list this is exactly
+/// [`scan_tweak_point`].
+pub fn scan_tweak_point_wrapped(
+    scan_sk: &SecretKey,
+    spend_pk: &PublicKey,
+    tweak_point: &PublicKey,
+    outputs: &OutputIndex,
+    wrappers: &[Wrapper],
+    labels: &[(u32, PublicKey)],
+) -> Vec<DetectedOutput> {
     if tweak_point.is_inf() || outputs.is_empty() {
         return Vec::new();
     }
     let shared_secret = compute_shared_secret_from_tweak(scan_sk, tweak_point);
-    scan_shared_secret(&shared_secret, spend_pk, outputs, labels)
+    scan_shared_secret_wrapped(&shared_secret, spend_pk, outputs, wrappers, labels)
+}
+
+/// [`scan_tweak_point_wrapped`] under a work budget: the same detections,
+/// or [`OverBudget`] if `budget` runs out before the k loop ends (see
+/// [`WorkBudget`] for what is charged).
+///
+/// The budget is shared across calls, so one budget can cover all the tweak
+/// points of a block. An identity tweak point, or an empty `outputs`, costs
+/// nothing: no candidate is computed.
+pub fn scan_tweak_point_budgeted(
+    scan_sk: &SecretKey,
+    spend_pk: &PublicKey,
+    tweak_point: &PublicKey,
+    outputs: &OutputIndex,
+    wrappers: &[Wrapper],
+    labels: &[(u32, PublicKey)],
+    budget: &mut WorkBudget,
+) -> Result<Vec<DetectedOutput>, OverBudget> {
+    if tweak_point.is_inf() || outputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let shared_secret = compute_shared_secret_from_tweak(scan_sk, tweak_point);
+    scan_shared_secret_with(
+        &shared_secret,
+        spend_pk,
+        outputs,
+        wrappers,
+        labels,
+        derive_output_tweak,
+        Some(budget),
+    )
 }
 
 /// The `k` loop of `ScanForSilentPayment`, starting from the shared secret.
@@ -422,22 +577,81 @@ pub fn scan_shared_secret(
     outputs: &OutputIndex,
     labels: &[(u32, PublicKey)],
 ) -> Vec<DetectedOutput> {
-    scan_shared_secret_with(shared_secret, spend_pk, outputs, labels, derive_output_tweak)
+    scan_shared_secret_wrapped(shared_secret, spend_pk, outputs, &[], labels)
 }
 
+/// [`scan_shared_secret`] with the block's wrapper list (CHIP-0057 "Matching
+/// Outputs under Wrappers").
+///
+/// At each k a candidate is tested under the forms `[None]` followed by
+/// `wrappers`, in that order: under `None` a coin matches when its puzzle
+/// hash is the candidate itself, under W when it is `W.wrap(candidate)`.
+/// Every coin matched under any form is recorded, with that form as its
+/// [`DetectedOutput::wrapper`] and the bare candidate as its `puzzle_hash`,
+/// and no later candidate is tried at that k. One counter k runs across all
+/// assets. With an empty list every candidate is tested bare only.
+pub fn scan_shared_secret_wrapped(
+    shared_secret: &[u8; 32],
+    spend_pk: &PublicKey,
+    outputs: &OutputIndex,
+    wrappers: &[Wrapper],
+    labels: &[(u32, PublicKey)],
+) -> Vec<DetectedOutput> {
+    match scan_shared_secret_with(
+        shared_secret,
+        spend_pk,
+        outputs,
+        wrappers,
+        labels,
+        derive_output_tweak,
+        None,
+    ) {
+        Ok(detected) => detected,
+        Err(OverBudget { .. }) => unreachable!("a scan without a budget is never over it"),
+    }
+}
+
+/// Every (form, output position) whose coin carries `candidate` under that
+/// form: the candidate itself first (form `None`), then `w.wrap(candidate)`
+/// for each wrapper in list order; positions in output order within a form.
+fn matches_under_forms(
+    outputs: &OutputIndex,
+    wrappers: &[Wrapper],
+    candidate: &[u8; 32],
+) -> Vec<(Option<Wrapper>, usize)> {
+    let mut found: Vec<(Option<Wrapper>, usize)> = outputs
+        .positions(candidate)
+        .iter()
+        .map(|&i| (None, i))
+        .collect();
+    for w in wrappers {
+        let wrapped = w.wrap(candidate);
+        found.extend(outputs.positions(&wrapped).iter().map(|&i| (Some(*w), i)));
+    }
+    found
+}
+
+/// The k loop shared by every scan. With `budget`, each candidate is charged
+/// before it is computed ([`WorkBudget`]) and the scan stops with
+/// [`OverBudget`] when one does not fit; without it, the loop is the CHIP's.
 fn scan_shared_secret_with(
     shared_secret: &[u8; 32],
     spend_pk: &PublicKey,
     outputs: &OutputIndex,
+    wrappers: &[Wrapper],
     labels: &[(u32, PublicKey)],
     derive_tweak: impl Fn(&[u8; 32], u32) -> ScalarField,
-) -> Vec<DetectedOutput> {
+    mut budget: Option<&mut WorkBudget>,
+) -> Result<Vec<DetectedOutput>, OverBudget> {
     let mut detected = Vec::new();
     if outputs.is_empty() {
-        return detected;
+        return Ok(detected);
     }
 
     for k in 0..K_MAX {
+        // The unlabeled candidate: its derivation and puzzle hash, and one
+        // wrap per wrapper.
+        charge_candidate(&mut budget, wrappers.len(), k)?;
         let tweak = derive_tweak(shared_secret, k);
         if tweak.is_zero() {
             break;
@@ -445,36 +659,40 @@ fn scan_shared_secret_with(
         let base_pk = derive_onetime_pk(spend_pk, &tweak);
         let base_ph = puzzle_hash_for_pk(&base_pk);
 
-        let hits = outputs.positions(&base_ph);
+        // The unlabeled candidate first, bare and under every wrapper.
+        let hits = matches_under_forms(outputs, wrappers, &base_ph);
         if !hits.is_empty() {
-            detected.extend(hits.iter().map(|&output_index| DetectedOutput {
+            detected.extend(hits.into_iter().map(|(wrapper, output_index)| DetectedOutput {
                 k,
                 tweak: tweak.clone(),
                 label: None,
                 puzzle_hash: base_ph,
                 onetime_pk: base_pk,
+                wrapper,
                 output_index,
             }));
             continue;
         }
 
         // Labels are detected by forward computation, in ascending order of
-        // m. The first label that matches wins at this k.
+        // m. The first label that matches under any form wins at this k.
         let mut found = false;
         for (m, label_pk) in labels {
+            charge_candidate(&mut budget, wrappers.len(), k)?;
             let labeled_pk = base_pk + label_pk;
             let labeled_ph = puzzle_hash_for_pk(&labeled_pk);
-            let hits = outputs.positions(&labeled_ph);
+            let hits = matches_under_forms(outputs, wrappers, &labeled_ph);
             if hits.is_empty() {
                 continue;
             }
             found = true;
-            detected.extend(hits.iter().map(|&output_index| DetectedOutput {
+            detected.extend(hits.into_iter().map(|(wrapper, output_index)| DetectedOutput {
                 k,
                 tweak: tweak.clone(),
                 label: Some(*m),
                 puzzle_hash: labeled_ph,
                 onetime_pk: labeled_pk,
+                wrapper,
                 output_index,
             }));
             break;
@@ -485,7 +703,7 @@ fn scan_shared_secret_with(
         }
     }
 
-    detected
+    Ok(detected)
 }
 
 /// Aggregate multiple sender secret keys into a single scalar.
@@ -841,7 +1059,7 @@ mod tests {
         // The inner procedure skips it too.
         let detected = scan_group_with_input_hash(
             &tv1_scan_sk(), &tv1_spend_pk(), &identity, &scalar(3),
-            &OutputIndex::new(&[bait]), &[],
+            &OutputIndex::new(&[bait]), &[], &[],
         );
         assert!(detected.is_empty());
     }
@@ -857,7 +1075,7 @@ mod tests {
 
         let detected = scan_group_with_input_hash(
             &tv1_scan_sk(), &tv1_spend_pk(), &sender_pk, &zero(),
-            &OutputIndex::new(&[bait]), &[],
+            &OutputIndex::new(&[bait]), &[], &[],
         );
         assert!(detected.is_empty(), "zero input_hash must be skipped");
     }
@@ -889,7 +1107,9 @@ mod tests {
         let tweak_fn = |ss: &[u8; 32], k: u32| {
             if k == 1 { zero() } else { derive_output_tweak(ss, k) }
         };
-        let stopped = scan_shared_secret_with(&ss, &tv1_spend_pk(), &outputs, &[], tweak_fn);
+        let stopped =
+            scan_shared_secret_with(&ss, &tv1_spend_pk(), &outputs, &[], &[], tweak_fn, None)
+                .unwrap();
         assert_eq!(stopped.iter().map(|d| d.k).collect::<Vec<_>>(), vec![0]);
     }
 
@@ -1087,5 +1307,258 @@ mod tests {
         assert_eq!(spend_tweak(&scan_sk, &t, None), t);
         let (label_scalar, _) = generate_label(&scan_sk, 1).unwrap();
         assert_eq!(spend_tweak(&scan_sk, &t, Some(1)), t.add(&label_scalar));
+    }
+
+    // ---------------------------------------------------------------------
+    // Matching under wrappers (CHIP "Matching Outputs under Wrappers",
+    // "Changes to the Procedures", "Scanning with CATs")
+    // ---------------------------------------------------------------------
+
+    fn cat_w() -> Wrapper {
+        Wrapper::cat([0x33; 32])
+    }
+
+    fn revocable_w2() -> Wrapper {
+        Wrapper::revocable([0x33; 32], [0x44; 32])
+    }
+
+    /// (k, label, puzzle_hash, output_index, tweak bytes) of each detection.
+    type Row = (u32, Option<u32>, [u8; 32], usize, [u8; 32]);
+
+    fn rows(detected: &[DetectedOutput]) -> Vec<Row> {
+        detected
+            .iter()
+            .map(|d| (d.k, d.label, d.puzzle_hash, d.output_index, d.tweak.to_bytes()))
+            .collect()
+    }
+
+    #[test]
+    fn test_wrapped_scan_without_wrappers_equals_bare_scan() {
+        // Unlabeled (TV1 recipient, two outputs, one coin repeated).
+        let (sender_pk, coin_id, phs) = pay_tv1_recipient(2);
+        let on_chain = [phs[0], [0xee; 32], phs[0], phs[1]];
+        let bare = scan_for_silent_payments(
+            &tv1_scan_sk(), &tv1_spend_pk(), &sender_pk, &[&coin_id], &on_chain, None,
+        );
+        let wrapped = scan_for_silent_payments_wrapped(
+            &tv1_scan_sk(), &tv1_spend_pk(), &sender_pk, &[&coin_id], &on_chain, &[], None,
+        );
+        assert_eq!(bare.len(), 3);
+        assert_eq!(rows(&wrapped), rows(&bare));
+        assert!(wrapped.iter().chain(&bare).all(|d| d.wrapper.is_none()));
+        // A wrapper list over bare coins changes nothing either.
+        let listed = scan_for_silent_payments_wrapped(
+            &tv1_scan_sk(), &tv1_spend_pk(), &sender_pk, &[&coin_id], &on_chain,
+            &[cat_w(), revocable_w2()], None,
+        );
+        assert_eq!(rows(&listed), rows(&bare));
+        assert!(listed.iter().all(|d| d.wrapper.is_none()));
+
+        // Labeled (TV3 style: label 1 of the TV1 scan key).
+        let scan_sk = tv1_scan_sk();
+        let (_, label_pk) = generate_label(&scan_sk, 1).unwrap();
+        let labeled = (scan_sk.public_key(), &tv1_spend_pk() + &label_pk);
+        let sender = test_sk(81);
+        let coin_id = [0x5eu8; 32];
+        let a_sum = ScalarField::from_bytes_raw(sender.to_bytes());
+        let ph = create_silent_payment_outputs(&a_sum, &[&coin_id], &[labeled]).unwrap()[0].1;
+        let mut labels = HashMap::new();
+        labels.insert(label_pk.to_bytes(), 1u32);
+        let bare = scan_for_silent_payments(
+            &scan_sk, &tv1_spend_pk(), &sender.public_key(), &[&coin_id], &[ph], Some(&labels),
+        );
+        let wrapped = scan_for_silent_payments_wrapped(
+            &scan_sk, &tv1_spend_pk(), &sender.public_key(), &[&coin_id], &[ph], &[],
+            Some(&labels),
+        );
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0].label, Some(1));
+        assert_eq!(rows(&wrapped), rows(&bare));
+        assert_eq!(wrapped[0].wrapper, None);
+    }
+
+    #[test]
+    fn test_cat_output_found_only_under_its_wrapper() {
+        let (sender_pk, coin_id, phs) = pay_tv1_recipient(1);
+        let p = phs[0];
+        let on_chain = [cat_w().wrap(&p)];
+        let scan = |wrappers: &[Wrapper]| {
+            scan_for_silent_payments_wrapped(
+                &tv1_scan_sk(), &tv1_spend_pk(), &sender_pk, &[&coin_id], &on_chain, wrappers,
+                None,
+            )
+        };
+
+        let found = scan(&[cat_w()]);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].k, found[0].label, found[0].output_index), (0, None, 0));
+        assert_eq!(found[0].wrapper, Some(cat_w()));
+        assert_eq!(found[0].puzzle_hash, p, "puzzle_hash stays the bare one-time hash");
+        assert_eq!(puzzle_hash_for_pk(&found[0].onetime_pk), p);
+
+        assert!(scan(&[]).is_empty(), "no wrapper list: tested bare only");
+        assert!(scan(&[Wrapper::cat([0x34; 32])]).is_empty(), "another asset");
+        assert!(scan(&[revocable_w2()]).is_empty(), "same asset, revocable");
+    }
+
+    #[test]
+    fn test_bare_and_wrapped_coins_of_one_puzzle_hash_all_reported() {
+        // Outputs Sharing a Puzzle Hash across assets: p bare, under W and
+        // under W2, in a scrambled output order. All three are recorded at one
+        // k, forms in the order [None, W, W2].
+        let (sender_pk, coin_id, phs) = pay_tv1_recipient(1);
+        let p = phs[0];
+        let on_chain = [revocable_w2().wrap(&p), p, cat_w().wrap(&p)];
+        let found = scan_for_silent_payments_wrapped(
+            &tv1_scan_sk(), &tv1_spend_pk(), &sender_pk, &[&coin_id], &on_chain,
+            &[cat_w(), revocable_w2()], None,
+        );
+        let got: Vec<(u32, Option<Wrapper>, usize)> =
+            found.iter().map(|d| (d.k, d.wrapper, d.output_index)).collect();
+        assert_eq!(
+            got,
+            vec![(0, None, 1), (0, Some(cat_w()), 2), (0, Some(revocable_w2()), 0)]
+        );
+        assert!(found.iter().all(|d| d.puzzle_hash == p && d.label.is_none()));
+        assert!(found.iter().all(|d| d.tweak == found[0].tweak));
+    }
+
+    #[test]
+    fn test_one_counter_across_assets() {
+        // The Vector 10 shape: the output at k = 0 is a CAT coin, the one at
+        // k = 1 is bare XCH. Both are found under [W]; without the list the
+        // k = 0 miss stops the scan, so "every later output" is missed too.
+        let (sender_pk, coin_id, phs) = pay_tv1_recipient(2);
+        let on_chain = [cat_w().wrap(&phs[0]), phs[1]];
+        let scan = |wrappers: &[Wrapper]| {
+            scan_for_silent_payments_wrapped(
+                &tv1_scan_sk(), &tv1_spend_pk(), &sender_pk, &[&coin_id], &on_chain, wrappers,
+                None,
+            )
+        };
+
+        let found = scan(&[cat_w()]);
+        let got: Vec<(u32, Option<Wrapper>, [u8; 32], usize)> =
+            found.iter().map(|d| (d.k, d.wrapper, d.puzzle_hash, d.output_index)).collect();
+        assert_eq!(got, vec![(0, Some(cat_w()), phs[0], 0), (1, None, phs[1], 1)]);
+        assert!(scan(&[]).is_empty());
+    }
+
+    #[test]
+    fn test_labeled_cat_output_found_under_wrapper() {
+        let scan_sk = tv1_scan_sk();
+        let (_, label_pk) = generate_label(&scan_sk, 2).unwrap();
+        let labeled = (scan_sk.public_key(), &tv1_spend_pk() + &label_pk);
+        let sender = test_sk(82);
+        let coin_id = [0x5fu8; 32];
+        let a_sum = ScalarField::from_bytes_raw(sender.to_bytes());
+        let ph = create_silent_payment_outputs(&a_sum, &[&coin_id], &[labeled]).unwrap()[0].1;
+        let mut labels = HashMap::new();
+        labels.insert(label_pk.to_bytes(), 2u32);
+        let on_chain = [revocable_w2().wrap(&ph)];
+        let scan = |wrappers: &[Wrapper]| {
+            scan_for_silent_payments_wrapped(
+                &scan_sk, &tv1_spend_pk(), &sender.public_key(), &[&coin_id], &on_chain,
+                wrappers, Some(&labels),
+            )
+        };
+
+        let found = scan(&[cat_w(), revocable_w2()]);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].k, found[0].label), (0, Some(2)));
+        assert_eq!(found[0].wrapper, Some(revocable_w2()));
+        assert_eq!(found[0].puzzle_hash, ph);
+        assert!(scan(&[]).is_empty());
+        assert!(scan(&[cat_w()]).is_empty());
+    }
+
+    #[test]
+    fn test_wrapped_scan_of_no_outputs_is_empty() {
+        let (sender_pk, coin_id, _) = pay_tv1_recipient(1);
+        let wrappers = [cat_w(), revocable_w2()];
+        assert!(scan_for_silent_payments_wrapped(
+            &tv1_scan_sk(), &tv1_spend_pk(), &sender_pk, &[&coin_id], &[], &wrappers, None,
+        )
+        .is_empty());
+        assert!(scan_shared_secret_wrapped(
+            &tv1_shared_secret(), &tv1_spend_pk(), &OutputIndex::new(&[]), &wrappers, &[],
+        )
+        .is_empty());
+    }
+
+    // ---------------------------------------------------------------------
+    // Work budget (a scanner policy, not part of the CHIP)
+    // ---------------------------------------------------------------------
+
+    /// Three payments to the TV1 recipient from one group, as a tweak point
+    /// and its outputs, and the change label of the TV1 scan key.
+    fn budget_fixture() -> (PublicKey, OutputIndex, Vec<(u32, PublicKey)>) {
+        let (sender_pk, coin_id, phs) = pay_tv1_recipient(3);
+        let input_hash = compute_input_hash(&[&coin_id], &sender_pk);
+        let mut tweak_point = sender_pk;
+        tweak_point.scalar_multiply(input_hash.as_bytes());
+        let (_, change_pk) = generate_label(&tv1_scan_sk(), 0).unwrap();
+        (tweak_point, OutputIndex::new(&phs), vec![(0, change_pk)])
+    }
+
+    fn budgeted(
+        tweak_point: &PublicKey,
+        outputs: &OutputIndex,
+        wrappers: &[Wrapper],
+        labels: &[(u32, PublicKey)],
+        units: u64,
+    ) -> (Result<Vec<DetectedOutput>, OverBudget>, u64) {
+        let mut budget = WorkBudget::new(units);
+        let result = scan_tweak_point_budgeted(
+            &tv1_scan_sk(), &tv1_spend_pk(), tweak_point, outputs, wrappers, labels, &mut budget,
+        );
+        (result, budget.remaining())
+    }
+
+    #[test]
+    fn test_budget_charges_every_k_one_per_candidate_plus_one_per_wrapper() {
+        // The outputs match at k = 0, 1, 2 (unlabeled, so no label is tried
+        // there); k = 3 tries the unlabeled candidate and the change label and
+        // ends the scan. With two wrappers each candidate costs 1 + 2 = 3:
+        // 3 x 3 + 2 x 3 = 15 units, not just the cost of k = 0.
+        let (tweak_point, outputs, labels) = budget_fixture();
+        let wrappers = [cat_w(), revocable_w2()];
+        let unbudgeted = scan_tweak_point_wrapped(
+            &tv1_scan_sk(), &tv1_spend_pk(), &tweak_point, &outputs, &wrappers, &labels,
+        );
+        assert_eq!(unbudgeted.iter().map(|d| d.k).collect::<Vec<_>>(), vec![0, 1, 2]);
+
+        let (at, left) = budgeted(&tweak_point, &outputs, &wrappers, &labels, 15);
+        assert_eq!(rows(&at.unwrap()), rows(&unbudgeted), "within the budget, nothing changes");
+        assert_eq!(left, 0);
+
+        let (over, _) = budgeted(&tweak_point, &outputs, &wrappers, &labels, 14);
+        assert_eq!(over.unwrap_err(), OverBudget { k: 3 });
+        // The budget runs out mid-scan, at the first k it cannot pay for.
+        let (early, left) = budgeted(&tweak_point, &outputs, &wrappers, &labels, 5);
+        assert_eq!(early.unwrap_err(), OverBudget { k: 1 });
+        assert_eq!(left, 2, "the candidate that does not fit is not charged");
+    }
+
+    #[test]
+    fn test_budget_charges_a_scan_without_wrappers() {
+        // No wrappers: each candidate still costs one unit, 3 + 2 = 5 here.
+        let (tweak_point, outputs, labels) = budget_fixture();
+        let (at, left) = budgeted(&tweak_point, &outputs, &[], &labels, 5);
+        assert_eq!(at.unwrap().len(), 3);
+        assert_eq!(left, 0);
+        let (over, _) = budgeted(&tweak_point, &outputs, &[], &labels, 4);
+        assert_eq!(over.unwrap_err(), OverBudget { k: 3 });
+    }
+
+    #[test]
+    fn test_budget_is_not_charged_when_no_candidate_is_computed() {
+        let (tweak_point, outputs, labels) = budget_fixture();
+        let wrappers = [cat_w()];
+        let (none, left) = budgeted(&tweak_point, &OutputIndex::new(&[]), &wrappers, &labels, 0);
+        assert!(none.unwrap().is_empty());
+        assert_eq!(left, 0);
+        let (none, _) = budgeted(&PublicKey::default(), &outputs, &wrappers, &labels, 0);
+        assert!(none.unwrap().is_empty(), "an identity tweak point is skipped for free");
     }
 }

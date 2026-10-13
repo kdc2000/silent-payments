@@ -1,14 +1,16 @@
 # rust-scanner
 
 A Rust sample implementation of a silent-payment scanning service and light
-client for CHIP-0057 silent payments on the Chia blockchain.
+client for CHIP-0057 silent payments on the Chia blockchain, for XCH coins and
+for CATs (CHIP-0057 "Extension to CATs").
 
 Silent payments let a sender derive a unique one-time puzzle hash per payment
 from a static recipient address using ECDH (over BLS12-381), so on-chain
 outputs are unlinkable to the recipient's published address. This workspace
 shows how a server can index the data needed for detection (CHIP-0057
 "Appendix A: Light Client Support") and how a light client can scan for its
-own payments without giving the server any of its keys.
+own payments, in XCH and in any CAT, without giving the server any of its
+keys.
 
 ## Workspace layout
 
@@ -18,19 +20,26 @@ The workspace is a Cargo workspace with three crates:
   scalar-field arithmetic, tagged hashing, key derivation (mnemonic to scan/
   spend keys), ECDH shared-secret computation, standard Chia puzzle-hash
   construction, and the sender, scanner and label procedures used by both the
-  service and the client. Includes the CHIP test vectors as tests. It has no
-  address codec.
+  service and the client. `wrapper.rs` holds the CHIP's wrapper
+  `W = (asset_id, hidden_ph)`, the `wrap(W, h)` function computed from tree
+  hashes alone, and `sort_wrappers`, the CHIP's total order of a block's
+  wrapper list. The scanner procedures exist bare and "wrapped" (every
+  candidate tested bare and under each wrapper of the block), with an
+  optional work budget. It has no address codec.
 
 - **`sp-service`** — The scanning service. Reads blocks from a local Chia full
-  node database, extracts sender synthetic public keys from on-chain puzzle
-  reveals, forms the spend groups, stores each block's tweak points and
-  outputs in an index, serves them over WebSocket, follows the chain tip, and
-  prunes blocks whose outputs are all spent. Ships a `sp-service` binary.
+  node database, runs each spend as consensus does, recognises the CHIP's
+  closed list of eligible spends (`layers.rs`), forms the spend groups across
+  assets, stores each block's tweak points, wrapper list and outputs in an
+  index, serves them over WebSocket, follows the chain tip, and prunes blocks
+  whose outputs are all spent. Ships the `sp-service` binary and two
+  read-only measurement tools, `sp_measure` and `sp_census`.
 
 - **`sp-client`** — The light client. Connects to the service over WebSocket,
-  fetches the tweak points and outputs of every block, scans them locally,
-  and stores detected coins in a local SQLite database. Ships a `sp-client`
-  binary.
+  fetches the tweak points, wrapper list and outputs of every block, scans
+  them locally (bare and under every wrapper of the block, within a scan-work
+  budget), and stores detected coins with their asset in a local SQLite
+  database. Ships the `sp-client` binary.
 
 `sp-service` and `sp-client` both depend on `sp-common`; `sp-client` also
 depends on `sp-service` for shared message and type definitions.
@@ -43,27 +52,58 @@ at every level, as CHIP-0057 "Key Derivation" requires: scan key
 use Chia's standard wallet path `m/12381/8444/2/<index>`, which stays
 unhardened.
 
-## The service's tweak list
+## Eligible spends and spend groups
 
-For each block the service publishes the tweak list CHIP-0057 defines in
-"Scanning a Block" and "Tweak Points" (`crates/sp-service/src/grouping.rs`):
+The service's `layers.rs` implements the CHIP's procedure `eligible_spend`,
+which returns a spend's key `A` and wrapper `W` for exactly three shapes of
+puzzle reveal, the CHIP's closed list ("Eligible CAT Spends"):
 
-- Only *eligible spends* take part: spends whose puzzle reveal is the standard
-  puzzle with one public key curried in. Any other spend contributes no key,
-  no coin ID and no edge.
-- **One tweak point per eligible spend** (Pass 1, the single-input groups).
-- **One tweak point per multi-input group** (Pass 2): every strongly connected
-  component of two or more eligible spends in the directed graph of
-  `ASSERT_CONCURRENT_SPEND` (opcode 64) conditions. Using directed components
-  keeps out a third party that merely asserts someone else's coin. A spend
-  that belongs to a multi-input group still has its own single-input tweak
-  point.
-- A group whose key sum is the identity element, or whose `input_hash` is
-  zero, is left out.
+1. the standard puzzle, bare: `(A, none)` — an XCH coin;
+2. `cat_v2` around the standard puzzle: `(A, (asset_id, none))` — a CAT coin;
+3. `cat_v2` around the CHIP-0038 revocation layer, spent on the holder's path
+   with the standard puzzle as the revealed holder puzzle:
+   `(A, (asset_id, hidden_ph))` — a revocable CAT coin.
 
-A tweak point is `T = input_hash * A_sum`. Each group's `input_hash` uses the
-lexicographically smallest coin ID of the group. The block's outputs are all
-coins created by its spends.
+`A` is always the synthetic public key curried into the standard puzzle, read
+from the on-chain puzzle reveal. Matching is exact at every layer (module
+hash, curried arguments, the tree hash of the whole layer). Every other spend
+— a CAT inside a CAT, a CAT around an offer's settlement coin, a revocable CAT
+spent through the issuer's hidden path, a puzzle that merely resembles one of
+these layers — contributes no key, no coin ID and no edge.
+
+The eligible spends of a block are the vertices of ONE directed graph of
+`ASSERT_CONCURRENT_SPEND` conditions, whatever their asset, so a cycle over
+XCH and CAT coins is one spend group with one key sum and one tweak point
+(CHIP-0057 "Spend Groups across Assets"). A group records the wrapper of each
+member.
+
+## The block record the service serves
+
+For each block the service publishes (`crates/sp-service/src/grouping.rs`):
+
+- **The tweak list** CHIP-0057 defines in "Scanning a Block" and "Tweak
+  Points": one tweak point per eligible spend (the single-input groups) and
+  one per multi-input group, that is per strongly connected component of two
+  or more eligible spends in the concurrent-spend graph. Using directed
+  components keeps out a third party that merely asserts someone else's coin.
+  A group whose key sum is the identity element, or whose `input_hash` is
+  zero, is left out. A tweak point is `T = input_hash * A_sum`, and each
+  group's `input_hash` uses the lexicographically smallest coin ID of the
+  group.
+- **The block's wrapper list** (CHIP-0057 "Wrapper List of a Block"): the
+  wrapper of every exact `cat_v2` spend of the block, eligible or not, sorted
+  in the CHIP's total order and deduplicated. Every `block_data` message
+  carries the list of the same height, as an empty list for a block without
+  CAT spends; a client never treats a missing list as an empty one.
+- **The block's outputs**: every coin created by the block's spends. For
+  pruning and for the UTXO-aware range request, a group's outputs include,
+  besides its own children, the children of any spend whose puzzle
+  announcement a coin of the group asserts (CHIP-0057 Appendix A), so a
+  payment made through an offer's settlement coin stays with the party's
+  group.
+
+A tweak index written before wrapper lists existed is refused, never served
+with empty lists.
 
 ## The client
 
@@ -80,37 +120,75 @@ coins created by its spends.
   characters); `--spend-pk` is the spend public key. The two flags must be
   given together and cannot be combined with `--mnemonic-file`.
 
+- **Scanning under every wrapper.** For each tweak point and each output
+  index `k`, the client computes the candidate one-time puzzle hash and tests
+  it bare (an XCH payment) and wrapped with each wrapper of the block's list
+  (`wrap(W, h)`, a CAT payment in that asset), for the unlabeled candidate and
+  for every registered label. Every coin of the block that matches is
+  recorded; `k` advances while any candidate matches. The detection keeps the
+  bare one-time puzzle hash (what the key derivation checks) beside the coin's
+  own puzzle hash and its asset.
+
 - **The coin store keeps a tweak, not a secret key.** For each detected coin
-  the database holds the output index `k`, the label, and the combined tweak
-  `(t_k + label_scalar) mod r`. A signer that holds the spend secret key
-  turns the tweak into the one-time key (`derive_onetime_sk_from_tweak` in
-  `crates/sp-client/src/scanner.rs`). A database written with an earlier
-  schema, which stored one-time secret keys, is rejected; delete it and
-  rescan.
+  the database holds the output index `k`, the label, the combined tweak
+  `(t_k + label_scalar) mod r`, and the coin's asset (none for XCH; the asset
+  ID and, for a revocable CAT, the hidden puzzle hash). A signer that holds
+  the spend secret key turns the tweak into the one-time key
+  (`derive_onetime_sk_for_detection` in `crates/sp-client/src/scanner.rs`).
+  Balances are reported per asset and never added across assets. A database
+  written by an earlier version of this client, before coins recorded their
+  asset, is upgraded once when opened; a database written with a schema that
+  stored one-time secret keys is rejected: delete it and rescan.
 
 - **Every block is fetched during catch-up.** A silent payment's puzzle hash
   is not known before the block's tweak points have been run through ECDH, so
-  no block can be ruled out in advance. The client requests the tweak points
-  and outputs of every indexed block in range and scans all of them; it does
-  not use the service's compact filters or its UTXO-aware range request to
-  skip blocks. A live block that is not the direct successor of the last
-  scanned height first triggers a range request for the heights in between.
+  no block can be ruled out in advance. The client requests the tweak points,
+  wrapper list and outputs of every indexed block in range and scans all of
+  them; it does not use the service's compact filters or its UTXO-aware range
+  request to skip blocks. A live block that is not the direct successor of
+  the last scanned height first triggers a range request for the heights in
+  between.
 
-- Tweak points come from another party, so each is validated (a valid element
-  of the prime-order G1 subgroup, not the identity) before it is multiplied by
-  the scan secret key.
+- **Served data is checked before any work is done on it.** Tweak points come
+  from another party, so each is validated (a valid element of the
+  prime-order G1 subgroup, not the identity) before it is multiplied by the
+  scan secret key, and repeated tweak points are scanned once. A block with
+  more wrapper entries or tweak points than any valid block can have, or
+  without a wrapper list, is refused: nothing is stored, no progress is
+  recorded, and the block is retried later.
+
+- **A scan-work budget bounds the work per block.** Every candidate puzzle
+  hash tested costs `1 + (number of wrappers in the block)` work units, at
+  every `k` the scan reaches. A block whose scan runs out of the budget is
+  refused like a malformed one. `--max-scan-work` sets the budget (default
+  20,000,000, about four minutes of wrap hashing on one core); it has no
+  unlimited value. Each `k` tests up to `--max-labels + 2` candidates, so the
+  budget should grow in proportion when more labels are scanned.
 
 - The change label (`m = 0`) is always scanned for; `--max-labels N` adds the
   labels `1..=N`. The scan stops at `K_max = 2400` outputs per spend group.
 
-## Measuring tweak data on mainnet
+## Measuring on mainnet
 
-`sp_measure` (in `crates/sp-service`) walks a height range of a synced full node's
-database, read-only, and writes one CSV row per transaction block: eligible spends,
-multi-input groups, the length of the tweak list, additions and distinct puzzle
-hashes, and the size of the transactions filter and of the header block. It can also
-time the client's per-tweak-point work. The output of a run on 2026-10-03 is in
-[`measurements/`](measurements/README.md).
+Two read-only tools in `crates/sp-service` walk a height range of a synced
+full node's database (opened read-only through the same block reader as the
+service; nothing is written, no RPC call is made):
+
+- `sp_measure` writes one CSV row per transaction block: eligible spends,
+  multi-input groups, the length of the tweak list, additions and distinct
+  puzzle hashes, and the size of the transactions filter and of the header
+  block. It can also time the client's per-tweak-point work. The output of a
+  run on 2026-10-03 is in [`measurements/`](measurements/README.md).
+- `sp_census` counts spends by puzzle kind (standard XCH, CAT over the
+  standard puzzle, CAT over the revocation layer, other CAT, other) and the
+  concurrent-spend cycles by the kinds they contain (`kinds`); compares the
+  cost of matching CAT-wrapped puzzle hashes against the paying group's assets
+  with matching against every asset of the block (`wrap-cost`); and counts
+  settlement-coin spends, who asserts their announcements, and the effect of
+  the cut-through rule on groups (`offers`).
+
+Both take `--db <path to blockchain_v2_mainnet.sqlite> --start <height>
+--end <height>`.
 
 ## Limitations
 
@@ -118,14 +196,17 @@ time the client's per-tweak-point work. The output of a run on 2026-10-03 is in
   the client's coin store rolls back when a block is replaced: data recorded
   for an orphaned block stays, and the block that replaced it is not
   re-indexed or rescanned.
-- The client trusts the service to return every tweak point and output of
-  every block: a service that withholds data can hide a payment. The service
-  never receives the client's keys, and the block requests do not show which
-  outputs are the client's, because the client asks for every block.
+- The client trusts the service to return every tweak point, wrapper and
+  output of every block: a service that withholds data can hide a payment.
+  The service never receives the client's keys, and the block requests do not
+  show which outputs are the client's, because the client asks for every
+  block.
 - **Spend-status checks reveal the client's coins to the service.** To track
   which detected coins have been spent, the client sends the coin IDs of its
   unspent coins to the service (`CheckCoinStatus`). A service that receives
   them knows those coins belong to one wallet.
+- The client detects and records CAT coins; spending them (building the CAT
+  spend around the one-time key) is left to a wallet.
 - This is sample code for testnet use, not a production wallet.
 
 ## Build, test and run
@@ -147,11 +228,25 @@ cargo run --bin sp-client -- --db-path coins.db --mnemonic-file mnemonic.txt
 cargo run --bin sp-client -- --list-coins --db-path coins.db
 ```
 
-`cargo test` runs the unit tests in each crate, the CHIP test-vector tests in
-`crates/sp-common/tests/chip_vectors.rs` (every intermediate value of the
-CHIP's vectors that these crates implement), the WebSocket API tests in
-`crates/sp-service/tests/ws_integration.rs`, and client-against-service sync
-tests in `crates/sp-client/tests/sync.rs`. These need no node and no network.
+`cargo test` needs no node and no network. It runs:
+
+- the unit tests in each crate, including the service's tests of the closed
+  list of eligible spends (`layers.rs`), of spend groups across assets and of
+  the cut-through association, and the client's tests of wrapped scanning,
+  refused blocks and the scan-work budget;
+- the CHIP test-vector tests. `crates/sp-common/tests/chip_vectors.rs` holds
+  hand-coded values of the XCH vectors. `crates/sp-common/tests/chip_vectors_json.rs`
+  and `crates/sp-client/tests/chip_vectors_client.rs` read the CHIP's vectors
+  file in place at the repository root, `tests/data/chip-0057-test_vectors.json`
+  (the same file the Python implementations read), check its sha256 before
+  parsing it, and recompute every scanner-side value of all thirteen numbered
+  vectors — including the CAT payment, the mixed XCH/CAT group, the revocable
+  CAT and the two payments through settlement coins — and run the client's
+  `scan_block` on each entry's coins with and without its wrapper list. The
+  service's unit tests read the same file for their CAT fixtures;
+- the WebSocket API tests in `crates/sp-service/tests/ws_integration.rs`
+  (including the wrapper list in `block_data`) and the client-against-service
+  sync tests in `crates/sp-client/tests/sync.rs`.
 
 The tests in `crates/sp-service/tests/integration.rs` use a local Chia full
 node:

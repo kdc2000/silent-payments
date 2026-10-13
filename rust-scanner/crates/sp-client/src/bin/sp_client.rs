@@ -13,10 +13,14 @@
 //!   sp-client --server-url ws://127.0.0.1:9999/ws --db-path coins.db
 //!   sp-client --list-coins --db-path coins.db
 //!   sp-client --max-labels 5 --db-path coins.db
+//!   sp-client --max-scan-work 50000000 --db-path coins.db
 //!   sp-client --scan-sk-file scan.key --spend-pk <96 hex chars> --db-path coins.db
+
+use std::num::NonZeroU64;
 
 use chia_bls::{PublicKey, SecretKey};
 use clap::Parser;
+use sp_client::coin_store::AssetBalance;
 
 /// Silent payment light client -- connects to scanning service, detects coins locally.
 #[derive(Parser)]
@@ -50,6 +54,23 @@ struct Args {
     /// Maximum label index to scan (0=change only, default 10)
     #[arg(long, default_value_t = 10)]
     max_labels: u32,
+
+    /// Scan-work budget per block, in work units: a bound on the work the
+    /// scan does. Every candidate puzzle hash tested costs 1 + (number of
+    /// wrappers in the block) units, at every k the scan reaches; a block whose
+    /// scan runs out of the budget is refused (logged as an error, nothing
+    /// stored or recorded, retried every 30 s). Each k tests up to
+    /// --max-labels + 2 candidates, so the budget shrinks as --max-labels
+    /// grows: raise it in proportion (about 20,000,000 x (max_labels + 2) / 12).
+    /// The default, 20,000,000, is about 4 minutes of wrap hashing; raise it
+    /// if a real block is refused. 0 is rejected and there is no unlimited
+    /// value.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = sp_client::ws_client::DEFAULT_MAX_SCAN_WORK
+    )]
+    max_scan_work: NonZeroU64,
 
     /// Start scanning from this block height (only applies on first run with empty DB)
     #[arg(long)]
@@ -109,6 +130,33 @@ fn last_scanned_for_start_height(start_height: u32) -> u32 {
     start_height.saturating_sub(1)
 }
 
+/// The balance view: the XCH balance first, then one line per CAT asset ID
+/// (in the order given, which `get_balance_by_asset` makes byte order).
+/// Amounts of different assets are never added together; XCH entries in
+/// `assets` are skipped because `xch` already reports them.
+fn balance_lines(xch: (u64, u64), assets: &[AssetBalance]) -> Vec<String> {
+    let (unspent, spent) = xch;
+    let mut lines = vec![format!(
+        "Balance: {} mojos unspent ({} XCH)",
+        unspent,
+        unspent as f64 / 1e12
+    )];
+    if spent > 0 {
+        lines.push(format!("Spent:   {} mojos ({} XCH)", spent, spent as f64 / 1e12));
+    }
+    for balance in assets {
+        if let Some(asset_id) = balance.asset_id {
+            lines.push(format!(
+                "CAT {}: {} units unspent ({} spent)",
+                hex::encode(asset_id),
+                balance.unspent,
+                balance.spent
+            ));
+        }
+    }
+    lines
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize tracing
@@ -132,7 +180,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             for coin in &coins {
                 println!("  coin_id: {}", hex::encode(coin.coin_id));
                 println!("  puzzle_hash: {}", hex::encode(coin.puzzle_hash));
-                println!("  amount: {} mojos", coin.amount);
+                match &coin.wrapper {
+                    None => {
+                        println!("  asset: XCH");
+                        println!("  amount: {} mojos", coin.amount);
+                    }
+                    Some(w) => {
+                        println!("  asset: {}", hex::encode(w.asset_id));
+                        if let Some(h) = w.hidden_puzzle_hash {
+                            println!("  hidden_puzzle_hash: {}", hex::encode(h));
+                        }
+                        println!(
+                            "  coin_puzzle_hash: {}",
+                            hex::encode(sp_common::wrap(Some(w), &coin.puzzle_hash))
+                        );
+                        println!("  amount: {} units", coin.amount);
+                    }
+                }
                 println!("  block_height: {}", coin.block_height);
                 if let Some(m) = coin.label {
                     println!("  label: m={}", m);
@@ -145,18 +209,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  ---");
             }
         }
-        let (unspent, spent) = store.get_balance()?;
-        println!(
-            "Balance: {} mojos unspent ({} XCH)",
-            unspent,
-            unspent as f64 / 1e12
-        );
-        if spent > 0 {
-            println!(
-                "Spent:   {} mojos ({} XCH)",
-                spent,
-                spent as f64 / 1e12
-            );
+        let xch = store.get_balance()?;
+        let assets = store.get_balance_by_asset()?;
+        for line in balance_lines(xch, &assets) {
+            println!("{line}");
         }
         return Ok(());
     }
@@ -188,6 +244,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting client, last scanned height: {}", last_height);
     tracing::info!("Connecting to: {}", args.server_url);
     tracing::info!("Label detection: max_labels={}", args.max_labels);
+    tracing::info!(
+        "Scan-work budget: {} wrap hashes per block (--max-scan-work)",
+        args.max_scan_work
+    );
 
     // Run the client (never returns unless Ctrl-C)
     sp_client::ws_client::run_client(
@@ -196,6 +256,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &keys.scan_sk,
         &keys.spend_pk,
         args.max_labels,
+        args.max_scan_work,
     )
     .await;
 
@@ -212,6 +273,43 @@ mod tests {
     // CHIP-0057 Test Vector 8 (hardened derivation).
     const TV8_SCAN_SK: &str = "0c474f92e8945069c200bb09302d1e569a9b52f59cc04a27874b1bca2adeca9f";
     const TV8_SPEND_PK: &str = "ad0c7b65a3392b62782b8c0784b10c64b0f4dc8fc2d46d2d3c7c0e1b899bf183f76996226ddf9145789d6b0bf3499219";
+
+    #[test]
+    fn test_balance_lines_list_xch_then_each_asset() {
+        let assets = [
+            AssetBalance { asset_id: None, unspent: 3500, spent: 0 },
+            AssetBalance { asset_id: Some([0x01; 32]), unspent: 700, spent: 300 },
+            AssetBalance { asset_id: Some([0xff; 32]), unspent: u64::MAX as u128 * 2, spent: 0 },
+        ];
+        assert_eq!(
+            balance_lines((3500, 0), &assets),
+            vec![
+                "Balance: 3500 mojos unspent (0.0000000035 XCH)".to_string(),
+                format!("CAT {}: 700 units unspent (300 spent)", "01".repeat(32)),
+                format!("CAT {}: 36893488147419103230 units unspent (0 spent)", "ff".repeat(32)),
+            ]
+        );
+        // A spent XCH total adds its line before the assets.
+        let lines = balance_lines((1, 2), &assets[..1]);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].starts_with("Spent:   2 mojos"));
+    }
+
+    #[test]
+    fn test_max_scan_work_flag_defaults_and_rejects_zero() {
+        let args = Args::try_parse_from(["sp-client"]).unwrap();
+        assert_eq!(args.max_scan_work, sp_client::ws_client::DEFAULT_MAX_SCAN_WORK);
+
+        let args = Args::try_parse_from(["sp-client", "--max-scan-work", "7"]).unwrap();
+        assert_eq!(args.max_scan_work.get(), 7);
+
+        // 0 is a value error, not an unknown argument; there is no unlimited value.
+        let err = match Args::try_parse_from(["sp-client", "--max-scan-work", "0"]) {
+            Ok(_) => panic!("--max-scan-work 0 must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
 
     #[test]
     fn test_start_height_block_itself_is_scanned() {

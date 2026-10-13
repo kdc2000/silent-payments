@@ -126,7 +126,7 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 3600)]
     pub prune_interval: u64,
 
-    /// Start indexing from this block height (only applies on first run with empty index).
+    /// Start indexing from this block height, that block included (only applies on first run with empty index).
     /// Also prunes existing data below this height.
     #[arg(long)]
     pub start_height: Option<u32>,

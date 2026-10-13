@@ -92,6 +92,22 @@ def get_coin_record(coin_id, optional=False):
     return _checked(data, "coin_record", optional)
 
 
+def get_coin_record_or_missing(coin_id):
+    """Coin record by name, ``None`` when the node says the coin does not exist.
+
+    Unlike ``get_coin_record(..., optional=True)``, a failed read (non-zero exit,
+    or a ``success == False`` body that is not the node's "not found" answer)
+    raises ``RuntimeError`` instead of being mistaken for a missing coin.
+    """
+    data = call("get_coin_record_by_name", _hex_arg(coin_id))
+    if data.get("success"):
+        return data["coin_record"]
+    code = (data.get("structuredError") or {}).get("code")
+    if code == "COIN_RECORD_NOT_FOUND" or "not found" in str(data.get("error", "")).lower():
+        return None
+    raise RuntimeError(f"coinset call failed: {data}")
+
+
 def get_puzzle_and_solution(coin_id, optional=False):
     """Fetch the puzzle reveal + solution for a spent coin (raises by default)."""
     data = call("get_puzzle_and_solution", _hex_arg(coin_id), optional=optional)
@@ -144,6 +160,30 @@ def get_additions_and_removals(height):
         "additions": data.get("additions", []),
         "removals": data.get("removals", []),
     }
+
+
+def get_block_spends(height, optional=False):
+    """Return every coin spend of a block: a list of ``{coin, puzzle_reveal, solution}``.
+
+    One call gives the whole block (no per-removal ``get_puzzle_and_solution``
+    fetch that could skip a spend). ``height`` is a block height, passed VERBATIM
+    (never 0x-prefixed). The response carries a ``success`` flag:
+    mandatory by default (raises ``RuntimeError``), ``optional=True`` returns
+    ``None`` instead. Used by the trade-block scan of the offer demo.
+    """
+    data = call("get_block_spends", height, optional=optional)
+    return _checked(data, "block_spends", optional)
+
+
+def get_all_mempool_tx_ids():
+    """Return the IDs (0x-prefixed hex) of every spend bundle in the mempool.
+
+    Mandatory (raises ``RuntimeError`` on a non-zero exit or ``success == False``):
+    an unreadable mempool must never be taken for a mempool without a bundle.
+    Used by the sweep resume of the offer demo (an accepted push that was dropped).
+    """
+    data = call("get_all_mempool_tx_ids")
+    return _checked(data, "tx_ids", False)
 
 
 def push_tx(wire_dict):

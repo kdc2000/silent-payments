@@ -139,6 +139,7 @@ def main():
         label = record["label"]
         label_str = "none" if label is None else ("0 (change)" if label == 0 else str(label))
         print(f"One-time puzzle hash: {record['puzzle_hash']}")
+        print(f"Asset:                {shared.asset_description(record['wrapper'])}")
         print(f"Output index k:       {record['k']}")
         print(f"Label:                {label_str}")
         # The spend handoff: (t_k + label_scalar) mod r. Not a secret key — the

@@ -468,6 +468,41 @@ class TestProcessBlock:
         assert {r["parent_coin_id"] for r in results} == {coin_name.hex()}
 
 
+    @patch("coinset.subprocess.run")
+    def test_process_block_reports_a_cat_payment_with_its_asset(self, mock_run):
+        """A CAT silent payment (issued and paid with the SDK in the simulator) is
+        reported by process_block with its wrapper: the CAT's asset, the bare
+        one-time puzzle hash and the wrapped puzzle hash of the coin on chain.
+        coinset is answered from the simulator's block."""
+        import chia_wallet_sdk as sdk
+        from tests.test_cat_adapter import issue_cat, sdk_cat_payment
+        from tests.test_recipient_flow import _coinset_backed_by
+
+        sim = sdk.Simulator()
+        cat = issue_cat(sim, 1_000)
+        address = sdk_adapter.encode_silent_payment_address(_recipient_keys)
+        height = sdk_cat_payment(sim, cat, address, 600)
+        mock_run.side_effect = _coinset_backed_by(sim, [])
+
+        results = process_block(height, _scan_sk_sdk, _spend_pk_sdk, _empty_labels())
+
+        assert len(results) == 1
+        (record,) = results
+        assert record["wrapper"] == {
+            "asset_id": bytes(cat.info.asset_id).hex(),
+            "hidden_puzzle_hash": None,
+        }
+        assert shared.asset_description(record["wrapper"]) == (
+            "CAT " + bytes(cat.info.asset_id).hex()
+        )
+        assert (record["amount"], record["k"], record["label"]) == (600, 0, None)
+        assert record["block_height"] == height
+        assert record["coin_puzzle_hash"] != record["puzzle_hash"]
+        state = sim.coin_state(bytes.fromhex(record["coin_id"]))
+        assert state is not None and state.spent_height is None
+        assert bytes(state.coin.puzzle_hash).hex() == record["coin_puzzle_hash"]
+
+
 # ==========================================================================
 # Multi-input: same-derivation-index + cross-index (opcode-64 concurrent-spend SCC)
 # ==========================================================================

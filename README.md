@@ -17,8 +17,8 @@ derived from its spend key.
 https://github.com/Chia-Network/chips/pull/198
 
 Read it for the protocol: address format, key derivation, sending, scanning,
-labels, and the test vectors. Comments in this repository refer to its sections
-by name.
+labels, the Extension to CATs, payments through settlement coins (offers), and
+the test vectors. Comments in this repository refer to its sections by name.
 
 ## What's in this repository
 
@@ -28,9 +28,16 @@ Three independent implementations:
 |-----------|------------|
 | top level | **SDK examples.** Scripts that use the [chia-wallet-sdk](https://github.com/xch-dev/chia-wallet-sdk) Python bindings for all cryptography and spend construction. |
 | [`pure-python/`](pure-python/README.md) | **From-scratch reference implementation.** The protocol written out directly on `chia_rs` primitives, with no wallet SDK, so every step can be read. It also generates the CHIP's test vectors. |
-| [`rust-scanner/`](rust-scanner/README.md) | **Scanning service and light client** in Rust: a server that indexes each block's tweak points, and a client that scans them locally. |
+| [`rust-scanner/`](rust-scanner/README.md) | **Scanning service and light client** in Rust: a server that indexes each block's tweak points and wrapper list, and a client that scans them locally. |
 
-All three follow the revised CHIP:
+Alongside them:
+
+| Directory | What it is |
+|-----------|------------|
+| [`scripts/`](scripts/) | **The Sage silent-offer demo** (SDK examples): an offer built with the SDK whose maker is paid at a silent payment address, taken in a Sage wallet on testnet11. See [below](#sage-silent-offer-demo). |
+| [`docs/measurements/`](docs/measurements/) | **Testnet11 records** of the trades made with this code. See [below](#testnet-records). |
+
+All three implementations follow the revised CHIP:
 
 - **Hardened key derivation.** The scan key is `m/12381n/8444n/12n/0n` and the
   spend key is `m/12381n/8444n/13n/0n`, hardened at every level.
@@ -42,6 +49,23 @@ All three follow the revised CHIP:
 - **Versioned addresses.** The SDK examples and `pure-python/` emit version 0
   addresses (`spxch1q…` / `tspxch1q…`) and apply the CHIP's decoding rules.
   `rust-scanner/` works with keys directly and has no address codec.
+- **CATs in the same spend group.** XCH, CATs and revocable CATs held in the
+  standard puzzle (the CHIP's Extension to CATs) form one spend group with one
+  tweak point, and a scanner tests each candidate bare and under each wrapper
+  of the block's wrapper list. The CHIP's machine-readable test vectors (13 of
+  them, including payments through settlement coins) drive the tests of all
+  three; `pure-python/gen_test_vectors.py` generates the file.
+
+## Pinned commits
+
+| What | Pin |
+|------|-----|
+| chia-wallet-sdk branch (the head CHIP-0057 links) | `110f366cc61a14ffb36da60f1cd389356b865b2a` (`110f366`), branch `chip-0057-silent-payments` of https://github.com/kdc2000/chia-wallet-sdk, pull request [xch-dev/chia-wallet-sdk#407](https://github.com/xch-dev/chia-wallet-sdk/pull/407) |
+| `chia_wallet_sdk` wheel the SDK examples and their tests require | `0.36.0+g1c362a25`, built from the branch's commit `1c362a25` (the commit before the head, which differs from it in the napi type definitions only); see [`BUILD.md`](BUILD.md) |
+| CHIP-0057 test vectors | `tests/data/chip-0057-test_vectors.json` and `pure-python/tests/data/chip-0057-test_vectors.json`, byte-identical copies of the CHIP's file; every loader checks their SHA-256 |
+
+CHIP-0057 names the commit of this repository it refers to; a README cannot name
+its own commit.
 
 ## SDK examples (top level)
 
@@ -54,8 +78,9 @@ pip install -r requirements.txt
 ```
 
 The scripts also need the `chia_wallet_sdk` wheel **with silent-payment
-support**, which is not yet in a release on PyPI. Build it from the pinned
-source as described in [`BUILD.md`](BUILD.md).
+support**, which is not yet in a release on PyPI (the `chia-wallet-sdk` package
+there has no silent-payment API). Build the wheel `0.36.0+g1c362a25` from the
+fork's branch as described in [`BUILD.md`](BUILD.md).
 
 On-chain lookups and broadcasting use the
 [`coinset`](https://github.com/AbandonedFactory/coinset) CLI, which must be on
@@ -73,7 +98,7 @@ python send_payment.py <silent_payment_address> -f mnemonic.txt
 # ... or through a Sage wallet (selects coins; several coins are bound together)
 python send_payment.py <silent_payment_address> --sage --amount 1000 [--fee 50]
 
-# Scan a block range for incoming payments
+# Scan a block range for incoming payments (XCH and CATs)
 python scanner.py -s <start_height> [-e <end_height>] -f mnemonic.txt [--labels 1,2,3]
 
 # Watch-only scan: scan secret key + spend PUBLIC key, no mnemonic
@@ -89,9 +114,9 @@ python spend_coin.py <coin_id_hex> -f mnemonic.txt [--sage]
 A mnemonic can be given with `-f <file>`, as words on the command line, or at a
 hidden prompt.
 
-`scanner.py` and `scan_coin.py` print the output index `k`, the label and the
-tweak of each coin they find, never a secret key. The change label (0) is always
-scanned for.
+`scanner.py` and `scan_coin.py` print the output index `k`, the label, the asset
+and the tweak of each coin they find, never a secret key. The change label (0)
+is always scanned for.
 
 **`--legacy-keys`** (`scanner.py`, `scan_coin.py`, `spend_coin.py`) derives the
 recipient keys with the unhardened paths `m/12381/8444/12/0` and
@@ -110,8 +135,77 @@ The tests run offline. They refuse to start unless the pinned `chia_wallet_sdk`
 wheel is installed in the active virtualenv (see `BUILD.md`). They cover the
 CHIP's machine-readable test vectors (`tests/test_chip0057_vectors.py`), the
 recipient flow end to end in the SDK's simulator, including the scripts
-(`tests/test_recipient_flow.py`), the block scanner against mocked `coinset`
-responses, and the SDK adapter.
+(`tests/test_recipient_flow.py`), CAT payments (`tests/test_cat_adapter.py`),
+the block scanner against mocked `coinset` responses, the SDK adapter, and the
+Sage silent-offer demo with a stand-in taker in the simulator
+(`tests/test_sage_silent_offer.py`). One test of the demo compares the sweep's
+cost with a full node's count and runs only when `SP_CHIA_PYTHON` names a
+chia-blockchain virtualenv's python; otherwise it skips, saying so.
+
+## Sage silent-offer demo
+
+`scripts/sage_silent_offer.py` builds an offer in which the maker offers XCH and
+asks to be paid a CAT **at its own silent payment address**, then follows the
+trade once a Sage wallet has taken it. The maker's mnemonic is read from a file
+given with `-f` and nowhere else. The steps, in order:
+
+```bash
+python scripts/sage_silent_offer.py -f maker_mnemonic.txt offer
+python scripts/sage_silent_offer.py -f maker_mnemonic.txt --run-dir <dir> preflight
+python scripts/sage_silent_offer.py -f maker_mnemonic.txt --run-dir <dir> scan
+python scripts/sage_silent_offer.py -f maker_mnemonic.txt --run-dir <dir> sweep              # dry run
+python scripts/sage_silent_offer.py -f maker_mnemonic.txt --run-dir <dir> sweep --broadcast  # the one push
+python scripts/sage_silent_offer.py -f maker_mnemonic.txt --run-dir <dir> report
+```
+
+- `offer` builds the offer file (`offer.txt`) from one of the maker's coins and
+  starts the run's record (`run.json`: coin IDs, puzzle hashes, amounts,
+  heights and scanner results; never a key or a tweak).
+- `preflight` checks the file against the CHIP's settlement rule, the maker's
+  signature and the chain before it is handed to anyone.
+- `scan` waits for the take, then finds the maker's CAT payment (output index
+  `k = 0`) and its silent XCH change (`k = 1`, label 0) in the trade block with
+  three scanners: the SDK, this repository's `scanner.py`, and the CHIP-0057
+  reference in `pure-python/` run over the block's tweak list and wrapper list
+  by `scripts/ref_scan_runner.py` (set `SP_REFERENCE_ROOT` to use another copy
+  of the reference).
+- `sweep` spends both coins back to the maker's ordinary address. Without
+  `--broadcast` nothing is sent; `--broadcast` is accepted by `sweep` alone and
+  pushes the bundle once, after a dry run has been approved. The fee is set from
+  the exact cost a full node charges, computed by `scripts/node_cost.py` in a
+  chia-blockchain virtualenv named by `SP_CHIA_PYTHON` (required for this step;
+  see `BUILD.md`).
+- `report` writes `report.md`: what an observer of the chain can and cannot
+  tell, and a check that no file of the run holds a secret.
+
+The take itself is made in Sage, by hand or over Sage's RPC, never by the
+script. The script talks to the chain through the `coinset` CLI only.
+
+**What kind of offer this is.** The demo offer is a plain SDK offer, not an
+offer Sage made: its XCH side is the maker's own coin, it carries no
+`ASSERT_BEFORE_SECONDS_ABSOLUTE` condition, and the maker's change goes to an
+unhinted one-time puzzle hash. Its CAT request is encoded as Sage encodes one,
+`(p amount (p))`, which is why Sage settles it as listed. The demo does not
+present the offer as indistinguishable from one Sage makes; what it shows is
+that a maker can ask to be paid silently in an offer that Sage takes and
+settles as written, and that nothing on the taker's side had to know that the
+destination was silent. In the
+recorded run, the take was made from Sage's wallet over Sage's RPC, at the
+author's request, rather than by hand in Sage's window. The record is
+[`docs/measurements/2026-10-11-testnet11-sage-silent-offer/`](docs/measurements/2026-10-11-testnet11-sage-silent-offer/README.md);
+its trade block is the regression fixture
+`tests/data/sage_offer_trade_block_4814854.json`.
+
+## Testnet records
+
+| Directory | What it records |
+|-----------|-----------------|
+| [`docs/measurements/2026-10-05-testnet11-silent-offers/`](docs/measurements/2026-10-05-testnet11-silent-offers/README.md) | Three XCH-for-CAT trades between two test wallets, with the maker, the taker, or both paid at a silent payment address; both sides built by this project's code. Cited by CHIP-0057's Security section. |
+| [`docs/measurements/2026-10-11-testnet11-sage-silent-offer/`](docs/measurements/2026-10-11-testnet11-sage-silent-offer/README.md) | One maker-silent offer built with the SDK and taken in Sage (block 4,814,854), the maker's coins found by three scanners and swept. |
+
+Each record holds its `run.json`, its `report.md` and a README; none holds a key
+or a tweak. The 2026-10-11 record also holds the offer file as handed over; its
+maker coin is spent, so the offer cannot be taken again.
 
 ## pure-python
 
@@ -134,7 +228,7 @@ python gen_test_vectors.py test_vectors.json
 ```
 
 Copies of that file drive the tests of both Python implementations
-(`pure-python/tests/data/` and `tests/data/`).
+(`pure-python/tests/data/` and `tests/data/`) and of `rust-scanner/`.
 
 ## rust-scanner
 
@@ -145,7 +239,7 @@ cargo test
 ```
 
 See [`rust-scanner/README.md`](rust-scanner/README.md) for the service's tweak
-list, the client's watch-only mode, and its limitations.
+list and wrapper list, the client's watch-only mode, and its limitations.
 
 ## License
 

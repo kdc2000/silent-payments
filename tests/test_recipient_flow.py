@@ -131,9 +131,11 @@ def test_scan_without_spend_secret_key_then_spend_with_it():
     assert len(records) == 1
     record = records[0]
     assert set(record) == {
-        "coin_id", "parent_coin_id", "puzzle_hash", "amount", "block_height",
-        "k", "label", "tweak",
+        "coin_id", "parent_coin_id", "puzzle_hash", "coin_puzzle_hash", "amount",
+        "block_height", "k", "label", "tweak", "wrapper",
     }
+    assert record["wrapper"] is None  # an XCH payment
+    assert record["coin_puzzle_hash"] == record["puzzle_hash"]
     assert (record["amount"], record["k"], record["label"]) == (2_500, 0, None)
     assert not _is_spent(sim, record["coin_id"])
 

@@ -13,6 +13,7 @@ with no BLS crypto and no chia_rs / chia_puzzles_py imports:
     that both keys are non-identity elements of the G1 subgroup; this module
     carries no codec of its own.
   - coin-id utilities (int_to_bytes, compute_coin_id).
+  - asset_description: the printed asset of a detection record (XCH or a CAT).
   - constants (K_MAX, TESTNET11_GENESIS, SP_ADDRESS_VERSION, SP_ADDRESS_MAX_LENGTH).
 """
 
@@ -104,6 +105,23 @@ def int_to_bytes(v: int) -> bytes:
 def compute_coin_id(parent: bytes, puzzle_hash: bytes, amount: int) -> bytes:
     """Compute a coin's ID: SHA256(parent_coin_info || puzzle_hash || amount)."""
     return hashlib.sha256(parent + puzzle_hash + int_to_bytes(amount)).digest()
+
+
+def asset_description(wrapper) -> str:
+    """The asset of a detection record, for display.
+
+    ``wrapper`` is a record's ``"wrapper"`` (``sdk_adapter.detections_to_records``):
+    ``None`` for XCH, else ``{"asset_id": hex, "hidden_puzzle_hash": hex or None}``.
+    Returns ``"XCH"``, ``"CAT <asset_id>"``, or, for a revocable CAT (CHIP-0038),
+    ``"revocable CAT <asset_id> (hidden puzzle hash <hash>)"``. Format glue only.
+    """
+    if wrapper is None:
+        return "XCH"
+    asset_id = wrapper["asset_id"]
+    hidden = wrapper.get("hidden_puzzle_hash")
+    if hidden is None:
+        return f"CAT {asset_id}"
+    return f"revocable CAT {asset_id} (hidden puzzle hash {hidden})"
 
 
 # CHIP-0057 Address Versioning: the data part of an SP address is a single

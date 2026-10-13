@@ -16,8 +16,9 @@ use std::collections::{HashMap, HashSet};
 use chia_bls::{PublicKey, SecretKey};
 
 use sp_common::{
-    derive_onetime_sk, generate_label, puzzle_hash_for_pk, scan_tweak_point, sorted_labels,
-    spend_tweak, OutputIndex, ScalarField,
+    derive_onetime_sk, generate_label, puzzle_hash_for_pk, scan_tweak_point_budgeted,
+    scan_tweak_point_wrapped, sorted_labels, spend_tweak, OutputIndex, ScalarField, WorkBudget,
+    Wrapper,
 };
 
 pub use sp_common::compute_shared_secret_from_tweak;
@@ -43,7 +44,17 @@ pub struct OutputMeta {
 #[derive(Debug, Clone)]
 pub struct DetectedCoin {
     pub coin_id: [u8; 32],
+    /// The BARE one-time puzzle hash: the standard puzzle hash of the one-time
+    /// key. For an XCH coin it is the coin's puzzle hash; for a CAT coin the
+    /// coin's puzzle hash is `wrap(wrapper, puzzle_hash)` (`coin_puzzle_hash`).
+    /// [`derive_onetime_sk_for_detection`] checks the one-time key against it.
     pub puzzle_hash: [u8; 32],
+    /// The coin's own puzzle hash, as created on chain.
+    pub coin_puzzle_hash: [u8; 32],
+    /// The wrapper under which the coin matched: `None` for XCH, `Some(W)`
+    /// for a CAT coin of asset `W.asset_id` (CHIP-0057 "Matching Outputs
+    /// under Wrappers").
+    pub wrapper: Option<Wrapper>,
     pub amount: u64,
     pub parent_coin_id: [u8; 32],
     /// Output index k within the spend group's shared secret.
@@ -97,6 +108,8 @@ pub fn derive_onetime_sk_from_tweak(
 /// Turn a detection plus the spend secret key into the one-time secret key.
 ///
 /// Scanning never calls this; a signer calls it when the coin is to be spent.
+/// The check is against the bare one-time puzzle hash, so it is the same for
+/// an XCH and a CAT detection.
 pub fn derive_onetime_sk_for_detection(
     detection: &DetectedCoin,
     spend_sk: &SecretKey,
@@ -122,18 +135,67 @@ pub fn derive_onetime_sk_for_detection(
 /// - The change label m = 0 is always checked, in addition to any `labels`
 ///   supplied by the caller (label public key -> label index). Labels are
 ///   tried in ascending order of m and the first match wins at each k.
-/// - A coin is reported once, even if the server repeats a tweak point or an
-///   output.
+/// - `wrappers` is the block's wrapper list (CHIP-0057 "Wrapper List of a
+///   Block"). Each candidate is tested bare and under every wrapper of the
+///   list, so a payment in a CAT is found; an empty list tests candidates
+///   bare only, which finds no CAT payment.
+/// - A coin is reported once, even if the server repeats a tweak point, an
+///   output or a wrapper.
 pub fn scan_block(
     scan_sk: &SecretKey,
     spend_pk: &PublicKey,
     tweaks: &[PublicKey],
     outputs: &[OutputMeta],
+    wrappers: &[Wrapper],
     labels: Option<&HashMap<[u8; 48], u32>>,
 ) -> Vec<DetectedCoin> {
+    match scan_block_with(scan_sk, spend_pk, tweaks, outputs, wrappers, labels, None) {
+        Ok(detected) => detected,
+        Err(BlockOverBudget { .. }) => unreachable!("a scan without a budget is never over it"),
+    }
+}
+
+/// A budgeted block scan ([`scan_block_budgeted`]) ran out of its budget at
+/// output index `k` of the tweak point at position `tweak_point` of `tweaks`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockOverBudget {
+    pub tweak_point: usize,
+    pub k: u32,
+}
+
+/// [`scan_block`] under a work budget shared by all of the block's tweak
+/// points ([`WorkBudget`]: each candidate tested costs one unit plus one per
+/// wrapper, at every k the scan reaches).
+///
+/// Returns the same detections as [`scan_block`], or [`BlockOverBudget`]
+/// when the budget runs out first; then no detection of the block is
+/// returned. A block with no outputs costs nothing, and neither does an
+/// identity tweak point. A repeated tweak point is charged each time it is
+/// scanned, so a caller that does not trust its input deduplicates them.
+pub fn scan_block_budgeted(
+    scan_sk: &SecretKey,
+    spend_pk: &PublicKey,
+    tweaks: &[PublicKey],
+    outputs: &[OutputMeta],
+    wrappers: &[Wrapper],
+    labels: Option<&HashMap<[u8; 48], u32>>,
+    budget: &mut WorkBudget,
+) -> Result<Vec<DetectedCoin>, BlockOverBudget> {
+    scan_block_with(scan_sk, spend_pk, tweaks, outputs, wrappers, labels, Some(budget))
+}
+
+fn scan_block_with(
+    scan_sk: &SecretKey,
+    spend_pk: &PublicKey,
+    tweaks: &[PublicKey],
+    outputs: &[OutputMeta],
+    wrappers: &[Wrapper],
+    labels: Option<&HashMap<[u8; 48], u32>>,
+    mut budget: Option<&mut WorkBudget>,
+) -> Result<Vec<DetectedCoin>, BlockOverBudget> {
     let mut detected = Vec::new();
     if tweaks.is_empty() || outputs.is_empty() {
-        return detected;
+        return Ok(detected);
     }
 
     let puzzle_hashes: Vec<[u8; 32]> = outputs.iter().map(|o| o.puzzle_hash).collect();
@@ -149,18 +211,40 @@ pub fn scan_block(
 
     let mut seen_coins: HashSet<[u8; 32]> = HashSet::new();
 
-    for tweak_point in tweaks {
+    for (position, tweak_point) in tweaks.iter().enumerate() {
         if tweak_point.is_inf() {
             continue;
         }
-        for hit in scan_tweak_point(scan_sk, spend_pk, tweak_point, &output_index, &label_list) {
+        let hits = match budget.as_deref_mut() {
+            Some(budget) => scan_tweak_point_budgeted(
+                scan_sk,
+                spend_pk,
+                tweak_point,
+                &output_index,
+                wrappers,
+                &label_list,
+                budget,
+            )
+            .map_err(|over| BlockOverBudget { tweak_point: position, k: over.k })?,
+            None => scan_tweak_point_wrapped(
+                scan_sk,
+                spend_pk,
+                tweak_point,
+                &output_index,
+                wrappers,
+                &label_list,
+            ),
+        };
+        for hit in hits {
             let output = &outputs[hit.output_index];
             if !seen_coins.insert(output.coin_id) {
                 continue;
             }
             detected.push(DetectedCoin {
                 coin_id: output.coin_id,
-                puzzle_hash: output.puzzle_hash,
+                puzzle_hash: hit.puzzle_hash,
+                coin_puzzle_hash: output.puzzle_hash,
+                wrapper: hit.wrapper,
                 amount: output.amount,
                 parent_coin_id: output.parent_coin_id,
                 k: hit.k,
@@ -170,7 +254,7 @@ pub fn scan_block(
         }
     }
 
-    detected
+    Ok(detected)
 }
 
 #[cfg(test)]
@@ -284,7 +368,7 @@ mod tests {
         let output = tv1_output();
 
         // Scanning takes the scan secret key and the spend PUBLIC key only.
-        let detections = scan_block(&scan_sk, &spend_pk, &[tweak_point], &[output], None);
+        let detections = scan_block(&scan_sk, &spend_pk, &[tweak_point], &[output], &[], None);
 
         assert_eq!(detections.len(), 1, "should detect exactly one coin");
         assert_eq!(
@@ -316,7 +400,7 @@ mod tests {
 
     #[test]
     fn test_scan_block_empty_tweaks() {
-        let detections = scan_block(&tv1_scan_sk(), &tv1_spend_pk(), &[], &[tv1_output()], None);
+        let detections = scan_block(&tv1_scan_sk(), &tv1_spend_pk(), &[], &[tv1_output()], &[], None);
         assert!(detections.is_empty(), "empty tweaks should produce no detections");
     }
 
@@ -335,6 +419,7 @@ mod tests {
             &tv1_spend_pk(),
             &[tv1_tweak_point()],
             &[non_matching_output],
+            &[],
             None,
         );
 
@@ -349,6 +434,7 @@ mod tests {
             &tv1_spend_pk(),
             &[tv1_tweak_point()],
             &[tv1_output()],
+            &[],
             None,
         );
 
@@ -369,6 +455,7 @@ mod tests {
             &tv1_spend_pk(),
             &[tv1_tweak_point()],
             &[tv1_output()],
+            &[],
             None,
         );
         let wrong_spend_sk = SecretKey::from_seed(&[9u8; 32]);
@@ -386,6 +473,7 @@ mod tests {
             &tv1_spend_pk(),
             &[tv1_tweak_point()],
             &[tv1_output()],
+            &[],
             None,
         );
 
@@ -427,6 +515,7 @@ mod tests {
             &tv1_spend_pk(),
             &[tv3_tweak_point()],
             &[tv3_labeled_output()],
+            &[],
             Some(&labels),
         );
 
@@ -445,6 +534,7 @@ mod tests {
             &tv1_spend_pk(),
             &[tv3_tweak_point()],
             &[tv3_labeled_output()],
+            &[],
             Some(&labels),
         );
 
@@ -484,6 +574,7 @@ mod tests {
             &tv1_spend_pk(),
             &[tv1_tweak_point()],
             &[tv1_output()],
+            &[],
             Some(&labels),
         );
 
@@ -500,7 +591,7 @@ mod tests {
             output(hex32(TV1_PH), 0x60, 300),
         ];
         let detections =
-            scan_block(&tv1_scan_sk(), &tv1_spend_pk(), &[tv1_tweak_point()], &outputs, None);
+            scan_block(&tv1_scan_sk(), &tv1_spend_pk(), &[tv1_tweak_point()], &outputs, &[], None);
 
         let found: Vec<(u32, [u8; 32], u64)> =
             detections.iter().map(|d| (d.k, d.coin_id, d.amount)).collect();
@@ -519,6 +610,7 @@ mod tests {
             &tv1_spend_pk(),
             &[tv1_tweak_point()],
             &outputs[..1],
+            &[],
             None,
         );
         assert!(detections.is_empty());
@@ -542,6 +634,7 @@ mod tests {
                 &tv1_spend_pk(),
                 &[tweak_point_for_coin(&coin_id)],
                 std::slice::from_ref(&change_output),
+                &[],
                 labels.as_ref(),
             );
             assert_eq!(detections.len(), 1, "change output must be detected");
@@ -580,7 +673,7 @@ mod tests {
             output(hex32(TV6_PH_K1), 0x04, 50),
         ];
         let detections =
-            scan_block(&tv1_scan_sk(), &tv1_spend_pk(), &[tv1_tweak_point()], &outputs, None);
+            scan_block(&tv1_scan_sk(), &tv1_spend_pk(), &[tv1_tweak_point()], &outputs, &[], None);
 
         let found: Vec<(u32, [u8; 32], u64)> =
             detections.iter().map(|d| (d.k, d.coin_id, d.amount)).collect();
@@ -605,7 +698,7 @@ mod tests {
             output(hex32(TV6_PH_K1), 0x02, 5_000),
         ];
         let detections =
-            scan_block(&tv1_scan_sk(), &tv1_spend_pk(), &[tv1_tweak_point()], &outputs, None);
+            scan_block(&tv1_scan_sk(), &tv1_spend_pk(), &[tv1_tweak_point()], &outputs, &[], None);
         assert_eq!(detections.len(), 2);
 
         let kept_by_policy: Vec<&DetectedCoin> =
@@ -633,6 +726,7 @@ mod tests {
             &tv1_spend_pk(),
             &[identity, tv1_tweak_point()],
             &outputs,
+            &[],
             None,
         );
         assert_eq!(detections.len(), 1);
@@ -643,7 +737,7 @@ mod tests {
     fn test_scan_block_repeated_tweak_point_reports_coin_once() {
         let tp = tv1_tweak_point();
         let detections =
-            scan_block(&tv1_scan_sk(), &tv1_spend_pk(), &[tp, tp], &[tv1_output()], None);
+            scan_block(&tv1_scan_sk(), &tv1_spend_pk(), &[tp, tp], &[tv1_output()], &[], None);
         assert_eq!(detections.len(), 1);
     }
 
@@ -679,9 +773,119 @@ mod tests {
             .collect();
         outputs.push(output(beyond_ph, 0xff, 1));
 
-        let detections = scan_block(&scan_sk, &tv1_spend_pk(), &[tweak_point], &outputs, None);
+        let detections = scan_block(&scan_sk, &tv1_spend_pk(), &[tweak_point], &outputs, &[], None);
         assert_eq!(detections.len(), K_MAX as usize);
         assert_eq!(detections.last().unwrap().k, K_MAX - 1);
         assert!(detections.iter().all(|d| d.coin_id != [0xff; 32]));
+    }
+
+    /// The CHIP-0057 vectors file, read in place (no copy).
+    fn chip_vector(name: &str) -> serde_json::Value {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/data/chip-0057-test_vectors.json"
+        );
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("cannot read the vectors file {path}: {e}"));
+        let all: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        all["payments"]
+            .as_array()
+            .and_then(|v| v.iter().find(|p| p["name"] == name))
+            .unwrap_or_else(|| panic!("no vector named {name}"))
+            .clone()
+    }
+
+    fn json32(v: &serde_json::Value) -> [u8; 32] {
+        hex32(v.as_str().expect("hex string"))
+    }
+
+    fn json_wrapper(v: &serde_json::Value) -> Wrapper {
+        Wrapper {
+            asset_id: json32(&v["asset_id"]),
+            hidden_puzzle_hash: if v["hidden_puzzle_hash"].is_null() {
+                None
+            } else {
+                Some(json32(&v["hidden_puzzle_hash"]))
+            },
+        }
+    }
+
+    /// Vector 9 (one CAT coin pays one unlabeled output in its asset) through
+    /// scan_block, from the vector's own tweak point and wrapper list: the
+    /// detection reproduces the vector's k, label, wrapper, bare and wrapped
+    /// puzzle hashes, spend tweak and one-time key; without the wrapper list
+    /// the payment is missed (the vector's negative control).
+    #[test]
+    fn test_scan_block_vector_9_cat_payment() {
+        let v = chip_vector("vector_9_cat_payment");
+        let out = &v["outputs"][0];
+        let recipient = &out["recipient"];
+        let scan_sk = SecretKey::from_bytes(&json32(&recipient["scan_sk"])).unwrap();
+        let spend_sk = SecretKey::from_bytes(&json32(&recipient["spend_sk"])).unwrap();
+        let spend_pk = spend_sk.public_key();
+        let tweak_bytes: [u8; 48] = hex::decode(v["tweak_point"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let tweak = PublicKey::from_bytes(&tweak_bytes).unwrap();
+        let wrappers: Vec<Wrapper> =
+            v["wrapper_list"].as_array().unwrap().iter().map(json_wrapper).collect();
+        let w = json_wrapper(&v["inputs"][0]["wrapper"]);
+        assert_eq!(wrappers, vec![w]);
+        let outputs = [OutputMeta {
+            puzzle_hash: json32(&out["wrapped_puzzle_hash"]),
+            coin_id: [0x5au8; 32],
+            amount: out["amount"].as_u64().unwrap(),
+            parent_coin_id: json32(&v["inputs"][0]["coin_id"]),
+        }];
+
+        let found = scan_block(&scan_sk, &spend_pk, &[tweak], &outputs, &wrappers, None);
+        assert_eq!(found.len(), 1);
+        let coin = &found[0];
+        assert_eq!(coin.k, out["k"].as_u64().unwrap() as u32);
+        assert_eq!(coin.label, None);
+        assert!(out["recipient"]["label"].is_null());
+        assert_eq!(coin.wrapper, Some(Wrapper::cat(w.asset_id)));
+        assert_eq!(coin.puzzle_hash, json32(&out["puzzle_hash"]));
+        assert_eq!(coin.coin_puzzle_hash, json32(&out["wrapped_puzzle_hash"]));
+        assert_eq!(coin.amount, 1000);
+        assert_eq!(coin.tweak.to_bytes(), json32(&out["spend_tweak"]));
+        let onetime_sk = derive_onetime_sk_for_detection(coin, &spend_sk).unwrap();
+        assert_eq!(onetime_sk.to_bytes(), json32(&out["onetime_sk"]));
+
+        let without = scan_block(&scan_sk, &spend_pk, &[tweak], &outputs, &[], None);
+        assert_eq!(
+            without.len() as u64,
+            v["negative_controls"]["detections_without_wrapper_list"].as_u64().unwrap()
+        );
+    }
+
+    /// A wrapper list that repeats a wrapper (a server that does not
+    /// de-duplicate) still reports each coin once.
+    #[test]
+    fn test_scan_block_reports_a_coin_once_with_repeated_wrappers() {
+        let v = chip_vector("vector_9_cat_payment");
+        let out = &v["outputs"][0];
+        let scan_sk = SecretKey::from_bytes(&json32(&out["recipient"]["scan_sk"])).unwrap();
+        let spend_pk = SecretKey::from_bytes(&json32(&out["recipient"]["spend_sk"]))
+            .unwrap()
+            .public_key();
+        let tweak_bytes: [u8; 48] = hex::decode(v["tweak_point"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let tweak = PublicKey::from_bytes(&tweak_bytes).unwrap();
+        let w = json_wrapper(&v["inputs"][0]["wrapper"]);
+        let outputs = [OutputMeta {
+            puzzle_hash: json32(&out["wrapped_puzzle_hash"]),
+            coin_id: [0x5bu8; 32],
+            amount: 1000,
+            parent_coin_id: json32(&v["inputs"][0]["coin_id"]),
+        }];
+
+        let found = scan_block(&scan_sk, &spend_pk, &[tweak, tweak], &outputs, &[w, w, w], None);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].wrapper, Some(w));
+        assert_eq!(found[0].k, 0);
     }
 }

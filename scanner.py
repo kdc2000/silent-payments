@@ -42,7 +42,11 @@ def process_block(height, scan_sk, spend_pk, labels):
     ``scan_sk`` is the scan SECRET key, ``spend_pk`` the spend PUBLIC key — the
     spend secret key is never needed to scan. Returns the
     ``sdk_adapter.detections_to_records`` dicts (``coin_id`` / ``parent_coin_id`` /
-    ``puzzle_hash`` / ``amount`` / ``block_height`` / ``k`` / ``label`` / ``tweak``).
+    ``puzzle_hash`` (bare one-time) / ``coin_puzzle_hash`` (on chain) / ``amount`` /
+    ``block_height`` / ``k`` / ``label`` / ``tweak`` / ``wrapper``). ``wrapper`` is
+    ``None`` for XCH and names the asset of a payment in a CAT (CHIP-0057
+    "Extension to CATs"); the SDK takes the block's wrapper list from its CAT
+    spends.
 
     Fetches the block's additions/removals through ``coinset``, filters coinbase
     coins caller-side (coinbase coins have no parent spend / puzzle reveal to
@@ -331,6 +335,7 @@ def main():
         print(f"  Amount:       {d['amount']} mojos")
         print(f"  Block Height: {d['block_height']}")
         print(f"  Address:      {address}")
+        print(f"  Asset:        {shared.asset_description(d['wrapper'])}")
         print(f"  Output k:     {d['k']}")
         print(f"  Label:        {label_str}")
         # (t_k + label_scalar) mod r — the spend handoff; not a secret key.

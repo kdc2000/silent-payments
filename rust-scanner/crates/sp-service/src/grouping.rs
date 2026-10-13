@@ -1,22 +1,48 @@
-use std::collections::HashMap;
+//! Spend groups of a block (CHIP-0057 "Inputs for Shared Secret Derivation",
+//! "Spend Groups across Assets") and the block record a light-wallet server
+//! serves: tweak points with their groups, the block's wrapper list and the
+//! block's outputs.
+//!
+//! Every coin spend of the block is deserialized and run exactly once into a
+//! [`SpendRecord`]: whether it is an eligible spend (and its key and wrapper),
+//! the wrapper it adds to the block's wrapper list, and the conditions that
+//! matter here (`CREATE_COIN`, `CREATE_PUZZLE_ANNOUNCEMENT`,
+//! `ASSERT_PUZZLE_ANNOUNCEMENT`, `ASSERT_CONCURRENT_SPEND`), parsed as
+//! consensus parses them.
+//!
+//! The eligible spends have three shapes (the standard puzzle bare, `cat_v2`
+//! around the standard puzzle, `cat_v2` around the revocation layer on the
+//! holder's path; see [`crate::layers`]). They are the vertices of ONE
+//! concurrent-spend graph whatever their asset, so a cycle over XCH and CAT
+//! coins is one spend group with one key sum and one tweak point. Each group
+//! records its members' wrappers and its outputs (its own children plus the
+//! children of the settlement coins whose puzzle announcement it asserts).
+
+use std::collections::{HashMap, HashSet};
 
 use chia_bls::PublicKey;
 use chia_consensus::conditions::{parse_args, Condition};
 use chia_consensus::flags::ConsensusFlags;
-use chia_consensus::opcodes::{parse_opcode, ASSERT_CONCURRENT_SPEND};
+use chia_consensus::opcodes::{
+    parse_opcode, ASSERT_CONCURRENT_SPEND, ASSERT_PUZZLE_ANNOUNCEMENT, CREATE_COIN,
+    CREATE_PUZZLE_ANNOUNCEMENT,
+};
 use chia_consensus::validation_error::{first, next, rest};
-use chia_protocol::{Bytes32, CoinSpend};
-use sp_common::{compute_input_hash, ScalarField};
+use chia_protocol::{Bytes32, Coin, CoinSpend};
+use clvmr::{Allocator, NodePtr};
+use sha2::{Digest, Sha256};
+use sp_common::{compute_input_hash, sort_wrappers, ScalarField, Wrapper};
 
-use crate::pk_extractor::extract_synthetic_pk_from_program;
+use crate::layers;
 use crate::types::OutputCoin;
 
 /// A spend group (CHIP-0057 "Inputs for Shared Secret Derivation"): either a
 /// single eligible spend, or a strongly connected component of two or more
-/// eligible spends in the block's concurrent-spend graph.
-#[derive(Debug, Clone)]
+/// eligible spends in the block's concurrent-spend graph. Its members may
+/// hold different assets ("Spend Groups across Assets").
+#[derive(Debug, Clone, Default)]
 pub struct SpendGroup {
-    /// Indices into the block's spend list.
+    /// Indices into the block's spend list, ascending.
     pub spend_indices: Vec<usize>,
     /// Aggregated sender public key (A_sum = sum of synthetic PKs, one term
     /// per coin).
@@ -27,106 +53,170 @@ pub struct SpendGroup {
     pub tweak_point: Option<PublicKey>,
     /// Coin IDs in this group (smallest-first, per CHIP spec for input_hash).
     pub coin_ids: Vec<Bytes32>,
+    /// The wrapper of each member, aligned with `spend_indices` (block order,
+    /// NOT the sorted `coin_ids`): `None` for an XCH coin, `Some(W)` for a
+    /// CAT coin. The CHIP needs these only as a set.
+    pub member_wrappers: Vec<Option<Wrapper>>,
+    /// The group's outputs for light-wallet cut-through, deduplicated by coin
+    /// ID. CHIP-0057 Appendix A: "A server that prunes or filters spend
+    /// groups for light clients must count among a group's outputs the
+    /// children of any spend whose puzzle announcement a coin of the group
+    /// asserts, not only the children of the group's own coins, so that a
+    /// payment through a settlement coin stays with the party's group."
+    pub outputs: Vec<OutputCoin>,
 }
 
-/// Result of processing a complete block: groups + outputs.
-#[derive(Debug, Clone)]
+/// The scanning record of one block: its spend groups (tweak points), its
+/// wrapper list and its outputs, all of one height.
+#[derive(Debug, Clone, Default)]
 pub struct GroupedBlock {
     pub height: u32,
     pub header_hash: Bytes32,
     pub groups: Vec<SpendGroup>,
+    /// Every coin created by the block's spends, in spend order: the matching
+    /// scope of a full scan.
     pub outputs: Vec<OutputCoin>,
+    /// The block's wrapper list (CHIP-0057 "Wrapper List of a Block"), in the
+    /// CHIP's total order; equal to [`block_wrappers`] of the block's spends.
+    pub wrappers: Vec<Wrapper>,
 }
 
-/// Process a block's coin spends into its spend groups with pre-computed
-/// tweak points (CHIP-0057 "Scanning a Block" and "Tweak Points").
+/// One coin spend of a block, deserialized and run once.
+struct SpendRecord {
+    coin_id: Bytes32,
+    /// eligible_spend: the key and wrapper of an eligible spend, else `None`.
+    eligible: Option<(PublicKey, Option<Wrapper>)>,
+    /// The wrapper this spend adds to the block's wrapper list (every exact
+    /// `cat_v2` spend, eligible or not).
+    wrapper: Option<Wrapper>,
+    /// Coin IDs named by its `ASSERT_CONCURRENT_SPEND` conditions.
+    asserted_concurrent: Vec<Bytes32>,
+    /// IDs of the puzzle announcements it makes: sha256(puzzle_hash || message).
+    puzzle_announcements: Vec<[u8; 32]>,
+    /// IDs named by its `ASSERT_PUZZLE_ANNOUNCEMENT` conditions.
+    asserted_puzzle_announcements: Vec<[u8; 32]>,
+    /// The coins it creates, in the order it outputs them.
+    children: Vec<OutputCoin>,
+}
+
+/// Deserialize and run a coin spend once.
+///
+/// A puzzle reveal that does not deserialize gives a record with nothing in
+/// it. A solution that does not deserialize is read as nil by
+/// eligible_spend (as [`layers::eligible_spend`] does) and the spend is not
+/// run. A spend that does not run has no edges, announcements or children.
+fn spend_record(spend: &CoinSpend) -> SpendRecord {
+    let coin_id = spend.coin.coin_id();
+    let mut record = SpendRecord {
+        coin_id,
+        eligible: None,
+        wrapper: None,
+        asserted_concurrent: Vec::new(),
+        puzzle_announcements: Vec::new(),
+        asserted_puzzle_announcements: Vec::new(),
+        children: Vec::new(),
+    };
+
+    let mut a = Allocator::new();
+    let Ok(puzzle) = clvmr::serde::node_from_bytes(&mut a, spend.puzzle_reveal.as_ref()) else {
+        return record;
+    };
+    let solution = clvmr::serde::node_from_bytes(&mut a, spend.solution.as_ref()).ok();
+    let nil = a.nil();
+    record.eligible = layers::eligible_spend_from_nodes(&a, puzzle, solution.unwrap_or(nil));
+    record.wrapper = layers::coin_wrapper_from_node(&a, puzzle);
+
+    let Some(solution) = solution else {
+        return record;
+    };
+    let dialect = clvmr::chia_dialect::ChiaDialect::new(clvmr::chia_dialect::ClvmFlags::empty());
+    let Ok(reduction) =
+        clvmr::run_program::run_program(&mut a, &dialect, puzzle, solution, u64::MAX)
+    else {
+        return record;
+    };
+    let parsed = parse_spend_conditions(&a, reduction.1, &coin_id, &spend.coin.puzzle_hash);
+    record.asserted_concurrent = parsed.asserted_concurrent;
+    record.puzzle_announcements = parsed.puzzle_announcements;
+    record.asserted_puzzle_announcements = parsed.asserted_puzzle_announcements;
+    record.children = parsed.children;
+    record
+}
+
+/// Process a block's coin spends into its scanning record: spend groups with
+/// pre-computed tweak points (CHIP-0057 "Scanning a Block", "Tweak Points"
+/// and "Spend Groups across Assets"), the block's wrapper list and its
+/// outputs.
 ///
 /// Algorithm:
-/// 1. Find the block's eligible spends: spends whose puzzle reveal is the
-///    standard puzzle, with the synthetic PK curried into it. Every other
-///    spend (CAT, NFT, singleton, ...) is ignored from here on: it contributes
-///    no key, no coin ID and no edge.
+/// 1. Run every coin spend once into a [`SpendRecord`]. The eligible spends
+///    ([`layers::eligible_spend_from_nodes`], CHIP-0057 "Eligible CAT
+///    Spends") are those whose puzzle reveal is the standard puzzle bare,
+///    `cat_v2` around the standard puzzle, or `cat_v2` around the revocation
+///    layer spent on the holder's path; the key is the synthetic PK of that
+///    standard puzzle, whatever the asset. Every other spend (NFT, singleton,
+///    a CAT inside a CAT, a CAT around a settlement coin, a revocable CAT on
+///    the issuer's hidden path, ...) contributes no key, no coin ID and no
+///    edge.
 /// 2. Pass 1 — every eligible spend on its own is a single-input group. This
 ///    includes spends that are also part of a multi-input group.
-/// 3. Pass 2 — run each eligible spend, collect its opcode-64
-///    `ASSERT_CONCURRENT_SPEND` conditions, and build a directed
-///    `(asserting -> asserted)` graph whose vertices are the eligible spends.
+/// 3. Pass 2 — the opcode-64 `ASSERT_CONCURRENT_SPEND` conditions of each
+///    eligible spend's full puzzle reveal (for a CAT, the CAT layer passes
+///    its inner conditions through) build ONE directed `(asserting ->
+///    asserted)` graph whose vertices are the eligible spends of every asset.
 ///    An assertion naming a coin that is not an eligible spend in this block
 ///    adds no edge. Every strongly connected component of size two or more is
-///    a multi-input group. SCC (not undirected connected components /
-///    union-find) excludes one-way polluters: an adversary that spends an
-///    unrelated coin asserting a victim's coin ID creates a unidirectional
-///    edge and is not in the victim's component.
+///    a multi-input group, whatever its members' assets. SCC (not undirected
+///    connected components / union-find) excludes one-way polluters: an
+///    adversary that spends an unrelated coin asserting a victim's coin ID
+///    creates a unidirectional edge and is not in the victim's component.
 /// 4. For each group: compute A_sum, input_hash, tweak_point = input_hash *
 ///    A_sum. Groups where A_sum is the identity or input_hash is zero are
-///    left out.
+///    left out. Each group records its members' wrappers and its outputs
+///    ([`group_outputs`]).
 ///
 /// The returned groups are the block's tweak list: one per single-input group
 /// (in block order), followed by one per multi-input group. `outputs` are all
 /// coins created by the block's spends, whatever their puzzle, because a
-/// tweak point carries no parent information.
+/// tweak point carries no parent information. `wrappers` is the block's
+/// wrapper list, from every exact `cat_v2` spend.
 pub fn group_spends(
     height: u32,
     header_hash: Bytes32,
     coin_spends: &[CoinSpend],
 ) -> GroupedBlock {
-    // Step 1: eligible spends, as (orig_idx, synthetic_pk, coin_id).
-    let mut standard_spends: Vec<(usize, PublicKey, Bytes32)> = Vec::new();
+    let records: Vec<SpendRecord> = coin_spends.iter().map(spend_record).collect();
+    let outputs: Vec<OutputCoin> =
+        records.iter().flat_map(|r| r.children.iter().cloned()).collect();
+    let wrappers = sort_wrappers(records.iter().filter_map(|r| r.wrapper));
+    let announced = puzzle_announcers(&records);
 
-    for (i, spend) in coin_spends.iter().enumerate() {
-        if let Some(pk) = extract_synthetic_pk_from_program(&spend.puzzle_reveal) {
-            let coin_id = spend.coin.coin_id();
-            standard_spends.push((i, pk, coin_id));
-        }
-    }
-
-    if standard_spends.is_empty() {
-        return GroupedBlock {
-            height,
-            header_hash,
-            groups: vec![],
-            outputs: collect_outputs(coin_spends),
-        };
-    }
-
-    let n = standard_spends.len();
+    // Step 1: eligible spends, as (orig_idx, synthetic_pk, wrapper, coin_id),
+    // in block order.
+    let eligible: Vec<(usize, PublicKey, Option<Wrapper>, Bytes32)> = records
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| r.eligible.map(|(pk, w)| (i, pk, w, r.coin_id)))
+        .collect();
+    let n = eligible.len();
 
     // Map each eligible spend's coin_id -> its local index. The opcode-64 arg is
     // a coin id, not an index, so this resolves asserted-coin targets to nodes.
     // Only eligible spends are in this map, so an assertion naming any other
     // coin resolves to nothing and adds no edge.
     let mut coin_id_to_local: HashMap<Bytes32, usize> = HashMap::with_capacity(n);
-    for (local_idx, (_orig_idx, _pk, coin_id)) in standard_spends.iter().enumerate() {
+    for (local_idx, (_orig_idx, _pk, _w, coin_id)) in eligible.iter().enumerate() {
         coin_id_to_local.insert(*coin_id, local_idx);
     }
 
     // Pass 2 graph: the directed opcode-64 adjacency list. Only eligible spends
-    // are run here, so conditions output by other spends add no edge.
+    // are vertices, so conditions output by other spends add no edge.
     // Edge direction is asserting_coin -> asserted_coin (Sage AssertConcurrent).
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (local_idx, (orig_idx, _pk, _coin_id)) in standard_spends.iter().enumerate() {
-        // Run puzzle + solution to get conditions.
-        let mut a = clvmr::Allocator::new();
-        let puzzle_node =
-            clvmr::serde::node_from_bytes(&mut a, coin_spends[*orig_idx].puzzle_reveal.as_ref());
-        let solution_node =
-            clvmr::serde::node_from_bytes(&mut a, coin_spends[*orig_idx].solution.as_ref());
-
-        if let (Ok(puzzle_node), Ok(solution_node)) = (puzzle_node, solution_node) {
-            let dialect =
-                clvmr::chia_dialect::ChiaDialect::new(clvmr::chia_dialect::ClvmFlags::empty());
-            if let Ok(output) = clvmr::run_program::run_program(
-                &mut a,
-                &dialect,
-                puzzle_node,
-                solution_node,
-                u64::MAX,
-            ) {
-                for asserted_id in parse_concurrent_spend_assertions(&a, output.1) {
-                    if let Some(&target_local) = coin_id_to_local.get(&asserted_id) {
-                        adj[local_idx].push(target_local);
-                    }
-                }
+    for (local_idx, (orig_idx, _pk, _w, _coin_id)) in eligible.iter().enumerate() {
+        for asserted_id in &records[*orig_idx].asserted_concurrent {
+            if let Some(&target_local) = coin_id_to_local.get(asserted_id) {
+                adj[local_idx].push(target_local);
             }
         }
     }
@@ -134,8 +224,15 @@ pub fn group_spends(
     let mut groups: Vec<SpendGroup> = Vec::new();
 
     // Pass 1: every eligible spend on its own is a single-input group.
-    for (orig_idx, pk, coin_id) in &standard_spends {
-        if let Some(group) = build_group(vec![*orig_idx], vec![*coin_id], [pk]) {
+    for (orig_idx, pk, wrapper, coin_id) in &eligible {
+        if let Some(group) = build_group(
+            vec![*orig_idx],
+            vec![*coin_id],
+            [pk],
+            vec![*wrapper],
+            &records,
+            &announced,
+        ) {
             groups.push(group);
         }
     }
@@ -144,12 +241,18 @@ pub fn group_spends(
     // group. A one-way polluter (c -> a, no edge back) sits in its own size-1
     // component and has already been emitted as its own single-input group.
     for members in tarjan_scc(&adj).iter().filter(|c| c.len() >= 2) {
-        let mut spend_indices: Vec<usize> =
-            members.iter().map(|&idx| standard_spends[idx].0).collect();
-        spend_indices.sort_unstable();
-        let coin_ids: Vec<Bytes32> = members.iter().map(|&idx| standard_spends[idx].2).collect();
-        let keys = members.iter().map(|&idx| &standard_spends[idx].1);
-        if let Some(group) = build_group(spend_indices, coin_ids, keys) {
+        // Local indices follow block order, so sorting them sorts the spend
+        // indices and keeps the member wrappers aligned with them.
+        let mut members = members.clone();
+        members.sort_unstable();
+        let spend_indices: Vec<usize> = members.iter().map(|&idx| eligible[idx].0).collect();
+        let member_wrappers: Vec<Option<Wrapper>> =
+            members.iter().map(|&idx| eligible[idx].2).collect();
+        let coin_ids: Vec<Bytes32> = members.iter().map(|&idx| eligible[idx].3).collect();
+        let keys = members.iter().map(|&idx| &eligible[idx].1);
+        if let Some(group) =
+            build_group(spend_indices, coin_ids, keys, member_wrappers, &records, &announced)
+        {
             groups.push(group);
         }
     }
@@ -158,8 +261,22 @@ pub fn group_spends(
         height,
         header_hash,
         groups,
-        outputs: collect_outputs(coin_spends),
+        outputs,
+        wrappers,
     }
+}
+
+/// The wrapper list of a block (CHIP-0057 "Wrapper List of a Block").
+///
+/// "Every coin spend whose puzzle reveal is exactly `cat_v2`, as matched in
+/// eligible_spend, adds its wrapper, so a settlement coin of an offer, a
+/// revocable CAT spent through the issuer's hidden path and any other CAT
+/// spend that is not eligible all count." The distinct wrappers come in the
+/// CHIP's total order ([`sort_wrappers`]); a block with no `cat_v2` spend has
+/// an empty list. A scanner tests every candidate bare and under every
+/// wrapper of this list.
+pub fn block_wrappers(coin_spends: &[CoinSpend]) -> Vec<Wrapper> {
+    sort_wrappers(coin_spends.iter().filter_map(layers::coin_wrapper))
 }
 
 /// Build a spend group from its members, or None if the group has no tweak
@@ -168,6 +285,9 @@ fn build_group<'a>(
     spend_indices: Vec<usize>,
     mut coin_ids: Vec<Bytes32>,
     keys: impl IntoIterator<Item = &'a PublicKey>,
+    member_wrappers: Vec<Option<Wrapper>>,
+    records: &[SpendRecord],
+    announced: &HashMap<[u8; 32], Vec<usize>>,
 ) -> Option<SpendGroup> {
     // Sorted so that coin_ids[0] is coin_id_L, the lexicographic minimum.
     coin_ids.sort();
@@ -179,12 +299,83 @@ fn build_group<'a>(
     }
 
     let tweak_point = compute_group_tweak(&coin_ids, &a_sum)?;
+    let outputs = group_outputs(&spend_indices, records, announced);
     Some(SpendGroup {
         spend_indices,
         a_sum,
         tweak_point: Some(tweak_point),
         coin_ids,
+        member_wrappers,
+        outputs,
     })
+}
+
+/// Every spend of the block that makes each puzzle announcement, by
+/// announcement ID (sha256(puzzle_hash || message)), in block order.
+///
+/// EVERY announcer of an ID is kept, never only the last: anyone can fund a
+/// coin that makes the same announcement (a second settlement coin paying
+/// the same notarized payment), and keeping only one would let a third party
+/// push a party's real payment out of its group's outputs.
+fn puzzle_announcers(records: &[SpendRecord]) -> HashMap<[u8; 32], Vec<usize>> {
+    let mut announced: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
+    for (i, record) in records.iter().enumerate() {
+        for id in &record.puzzle_announcements {
+            announced.entry(*id).or_default().push(i);
+        }
+    }
+    announced
+}
+
+/// The coins that count as a group's outputs for light-wallet cut-through
+/// (the reference's `groups.group_outputs`).
+///
+/// CHIP-0057 Appendix A: "A server that prunes or filters spend groups for
+/// light clients must count among a group's outputs the children of any
+/// spend whose puzzle announcement a coin of the group asserts, not only the
+/// children of the group's own coins, so that a payment through a settlement
+/// coin stays with the party's group."
+///
+/// The outputs are the children of the group's coins (`members`), then, for
+/// each member and each puzzle announcement it asserts with
+/// `ASSERT_PUZZLE_ANNOUNCEMENT`, the children of every spend that makes that
+/// announcement ([`puzzle_announcers`]) and is not a member, deduplicated by
+/// coin ID in that order. Coin announcements are not followed: CAT2 itself
+/// makes and asserts coin announcements for its ring, and ordinary wallets
+/// use them to bind their own coins.
+///
+/// This set feeds the UTXO-aware path. The whole-block output list
+/// ([`GroupedBlock::outputs`]) stays the matching scope of a full scan.
+fn group_outputs(
+    members: &[usize],
+    records: &[SpendRecord],
+    announced: &HashMap<[u8; 32], Vec<usize>>,
+) -> Vec<OutputCoin> {
+    let mut outputs: Vec<OutputCoin> = Vec::new();
+    let mut seen: HashSet<Bytes32> = HashSet::new();
+    let mut add = |children: &[OutputCoin]| {
+        for child in children {
+            if seen.insert(child.coin_id) {
+                outputs.push(child.clone());
+            }
+        }
+    };
+    for &member in members {
+        add(&records[member].children);
+    }
+    for &member in members {
+        for id in &records[member].asserted_puzzle_announcements {
+            let Some(announcers) = announced.get(id) else {
+                continue;
+            };
+            for &announcer in announcers {
+                if !members.contains(&announcer) {
+                    add(&records[announcer].children);
+                }
+            }
+        }
+    }
+    outputs
 }
 
 /// Pre-compute the tweak point for a group: input_hash * A_sum.
@@ -220,28 +411,52 @@ fn tweak_point_from_input_hash(input_hash: &ScalarField, a_sum: &PublicKey) -> O
     Some(tweak_point)
 }
 
-/// Collect the coin IDs asserted by the `ASSERT_CONCURRENT_SPEND` conditions
-/// in a spend's output condition list (the directed-edge targets for Pass 2).
+/// The conditions of one spend that grouping reads.
+#[derive(Default)]
+struct SpendConditions {
+    /// `ASSERT_CONCURRENT_SPEND` (64) coin IDs: the directed-edge targets.
+    asserted_concurrent: Vec<Bytes32>,
+    /// `CREATE_PUZZLE_ANNOUNCEMENT` (62) announcement IDs.
+    puzzle_announcements: Vec<[u8; 32]>,
+    /// `ASSERT_PUZZLE_ANNOUNCEMENT` (63) announcement IDs.
+    asserted_puzzle_announcements: Vec<[u8; 32]>,
+    /// `CREATE_COIN` (51) children.
+    children: Vec<OutputCoin>,
+}
+
+/// Read the conditions grouping needs from a spend's output condition list:
+/// `CREATE_COIN` (51), `CREATE_PUZZLE_ANNOUNCEMENT` (62),
+/// `ASSERT_PUZZLE_ANNOUNCEMENT` (63) and `ASSERT_CONCURRENT_SPEND` (64).
 ///
-/// A condition counts exactly when consensus treats it as condition 64 with a
-/// coin-ID argument, and the consensus crate's own parser decides that:
+/// A condition counts exactly when consensus treats it as one of these, and
+/// the consensus crate's own parser decides that:
 /// - `chia_consensus::opcodes::parse_opcode` recognises the opcode. Opcode 64
 ///   is the ONE-byte atom `0x40`. A two-byte atom with a leading zero
 ///   (`0x0040`) is rejected there ("no redundant leading zeroes") and is an
 ///   unknown condition that consensus ignores, so it adds no edge here.
-/// - `chia_consensus::conditions::parse_args` requires the first argument to
-///   be an atom of exactly 32 bytes. Consensus mode (no mempool flags) is
-///   used, in which further arguments after the coin ID are allowed.
+/// - `chia_consensus::conditions::parse_args` checks the arguments: a coin ID,
+///   puzzle hash or announcement ID must be an atom of exactly 32 bytes; a
+///   `CREATE_COIN` amount is the consensus unsigned integer (negative or
+///   larger than u64 is rejected, never truncated); an announcement message
+///   is at most 1024 bytes. Consensus mode (no mempool flags) is used, in
+///   which further arguments are allowed.
+///
+/// A child's coin ID is that of `Coin { parent: coin_id, puzzle_hash,
+/// amount }`; an announcement's ID is sha256(`puzzle_hash` || message), with
+/// the announcing coin's own puzzle hash. Coin announcements (60, 61) are not
+/// read.
 ///
 /// The list is walked the way `parse_conditions` walks it. Anything consensus
 /// would reject (a condition that is not a list, a malformed argument, an
-/// improper list tail) cannot occur in a valid block; here it adds no edge.
-fn parse_concurrent_spend_assertions(
-    a: &clvmr::Allocator,
-    conditions_node: clvmr::NodePtr,
-) -> Vec<Bytes32> {
+/// improper list tail) cannot occur in a valid block; here it is skipped.
+fn parse_spend_conditions(
+    a: &Allocator,
+    conditions_node: NodePtr,
+    coin_id: &Bytes32,
+    puzzle_hash: &Bytes32,
+) -> SpendConditions {
     let flags = ConsensusFlags::empty();
-    let mut asserted: Vec<Bytes32> = Vec::new();
+    let mut parsed = SpendConditions::default();
 
     let mut iter = conditions_node;
     while let Ok(Some((condition, tail))) = next(a, iter) {
@@ -250,21 +465,58 @@ fn parse_concurrent_spend_assertions(
         let Ok(op_node) = first(a, condition) else {
             continue;
         };
-        if parse_opcode(a, op_node, flags) != Some(ASSERT_CONCURRENT_SPEND) {
+        let Some(op) = parse_opcode(a, op_node, flags) else {
+            continue;
+        };
+        if !matches!(
+            op,
+            CREATE_COIN
+                | CREATE_PUZZLE_ANNOUNCEMENT
+                | ASSERT_PUZZLE_ANNOUNCEMENT
+                | ASSERT_CONCURRENT_SPEND
+        ) {
             continue;
         }
         let Ok(args) = rest(a, condition) else {
             continue;
         };
-        if let Ok(Condition::AssertConcurrentSpend(id_node)) =
-            parse_args(a, args, ASSERT_CONCURRENT_SPEND, flags)
-        {
-            if let Ok(id) = Bytes32::try_from(a.atom(id_node).as_ref()) {
-                asserted.push(id);
+        match parse_args(a, args, op, flags) {
+            Ok(Condition::CreateCoin(ph_node, amount, _hint)) => {
+                let Ok(child_ph) = Bytes32::try_from(a.atom(ph_node).as_ref()) else {
+                    continue;
+                };
+                let child = Coin {
+                    parent_coin_info: *coin_id,
+                    puzzle_hash: child_ph,
+                    amount,
+                };
+                parsed.children.push(OutputCoin {
+                    puzzle_hash: child_ph,
+                    coin_id: child.coin_id(),
+                    amount,
+                    parent_coin_id: *coin_id,
+                });
             }
+            Ok(Condition::CreatePuzzleAnnouncement(msg)) => {
+                let mut hasher = Sha256::new();
+                hasher.update(puzzle_hash.as_ref());
+                hasher.update(a.atom(msg).as_ref());
+                parsed.puzzle_announcements.push(hasher.finalize().into());
+            }
+            Ok(Condition::AssertPuzzleAnnouncement(id_node)) => {
+                if let Ok(id) = <[u8; 32]>::try_from(a.atom(id_node).as_ref()) {
+                    parsed.asserted_puzzle_announcements.push(id);
+                }
+            }
+            Ok(Condition::AssertConcurrentSpend(id_node)) => {
+                if let Ok(id) = Bytes32::try_from(a.atom(id_node).as_ref()) {
+                    parsed.asserted_concurrent.push(id);
+                }
+            }
+            _ => {}
         }
     }
-    asserted
+    parsed
 }
 
 /// Iterative Tarjan strongly-connected-components over a directed adjacency list.
@@ -336,98 +588,6 @@ fn tarjan_scc(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
     components
 }
 
-/// Collect all output coins created in this block's transactions.
-fn collect_outputs(coin_spends: &[CoinSpend]) -> Vec<OutputCoin> {
-    let mut outputs = Vec::new();
-    for spend in coin_spends {
-        // Run puzzle + solution to get CREATE_COIN conditions (opcode 51)
-        let mut a = clvmr::Allocator::new();
-        let puzzle_node =
-            clvmr::serde::node_from_bytes(&mut a, spend.puzzle_reveal.as_ref());
-        let solution_node =
-            clvmr::serde::node_from_bytes(&mut a, spend.solution.as_ref());
-
-        if let (Ok(pn), Ok(sn)) = (puzzle_node, solution_node) {
-            let dialect = clvmr::chia_dialect::ChiaDialect::new(clvmr::chia_dialect::ClvmFlags::empty());
-            if let Ok(output) =
-                clvmr::run_program::run_program(&mut a, &dialect, pn, sn, u64::MAX)
-            {
-                parse_create_coin_conditions(&a, output.1, &spend.coin.coin_id(), &mut outputs);
-            }
-        }
-    }
-    outputs
-}
-
-/// Parse CREATE_COIN (opcode 51) conditions to extract output coins.
-fn parse_create_coin_conditions(
-    a: &clvmr::Allocator,
-    conditions_node: clvmr::NodePtr,
-    parent_coin_id: &Bytes32,
-    outputs: &mut Vec<OutputCoin>,
-) {
-    let mut current = conditions_node;
-    while let clvmr::SExp::Pair(first, rest) = a.sexp(current) {
-        if let clvmr::SExp::Pair(op_node, args_node) = a.sexp(first) {
-            if let clvmr::SExp::Atom = a.sexp(op_node) {
-                let op_bytes = a.atom(op_node);
-                let opcode = if op_bytes.as_ref().len() == 1 {
-                    op_bytes.as_ref()[0] as u16
-                } else {
-                    current = rest;
-                    continue;
-                };
-
-                if opcode == 51 {
-                    // CREATE_COIN: (51 puzzle_hash amount ...)
-                    if let clvmr::SExp::Pair(ph_node, rest2) = a.sexp(args_node) {
-                        if let clvmr::SExp::Pair(amt_node, _) = a.sexp(rest2) {
-                            if let (clvmr::SExp::Atom, clvmr::SExp::Atom) =
-                                (a.sexp(ph_node), a.sexp(amt_node))
-                            {
-                                let ph_bytes = a.atom(ph_node);
-                                let amt_bytes = a.atom(amt_node);
-                                if ph_bytes.as_ref().len() == 32 {
-                                    let puzzle_hash: Bytes32 =
-                                        ph_bytes.as_ref().try_into().unwrap();
-                                    // Parse amount as big-endian unsigned integer
-                                    let amount = bytes_to_u64(amt_bytes.as_ref());
-                                    // Compute coin_id = SHA256(parent || puzzle_hash || amount)
-                                    let coin = chia_protocol::Coin {
-                                        parent_coin_info: *parent_coin_id,
-                                        puzzle_hash,
-                                        amount,
-                                    };
-                                    let coin_id = coin.coin_id();
-                                    outputs.push(OutputCoin {
-                                        puzzle_hash,
-                                        coin_id,
-                                        amount,
-                                        parent_coin_id: *parent_coin_id,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        current = rest;
-    }
-}
-
-/// Convert big-endian bytes to u64. Handles Chia's variable-length integer encoding.
-fn bytes_to_u64(bytes: &[u8]) -> u64 {
-    if bytes.is_empty() {
-        return 0;
-    }
-    let mut result: u64 = 0;
-    for &b in bytes {
-        result = (result << 8) | b as u64;
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     //! Self-contained, no-DB grouping fixtures.
@@ -450,166 +610,17 @@ mod tests {
     //!     detected through Pass 2 grouping).
 
     use super::*;
+    use crate::pk_extractor::extract_synthetic_pk_from_program;
+    use crate::test_support::*;
+    // Explicit, so it shadows chia_consensus's `Condition` from `super::*`.
+    use crate::test_support::Condition;
     use chia_bls::SecretKey;
-    use chia_protocol::{Coin, CoinSpend, Program};
-    use chia_puzzle_types::standard::StandardArgs;
-    use chia_puzzles::P2_DELEGATED_PUZZLE_OR_HIDDEN_PUZZLE;
-    use clvm_traits::ToClvm;
-    use clvm_utils::CurriedProgram;
-    use clvmr::serde::{node_from_bytes, node_to_bytes};
-    use clvmr::{Allocator, NodePtr};
+    use chia_protocol::{CoinSpend, Program};
+    use clvmr::Allocator;
     use sp_common::{
-        aggregate_sender_sks, create_silent_payment_outputs, scan_tweak_point, OutputIndex,
+        aggregate_sender_sks, create_silent_payment_outputs, scan_tweak_point,
+        scan_tweak_point_wrapped, OutputIndex,
     };
-
-    /// `(opcode, [arg-bytes, ...])`
-    type Condition = (u16, Vec<Vec<u8>>);
-
-    /// Opcode values at or above this are test markers for a NON-canonical
-    /// two-byte encoding of the low byte: `RAW_TWO_BYTE | 64` is the atom
-    /// `0x0040`, not the canonical one-byte `0x40`.
-    const RAW_TWO_BYTE: u16 = 0x8000;
-
-    /// Derive a deterministic secret key from a small seed byte. Used directly
-    /// as a coin's synthetic secret key.
-    fn synthetic_sk(seed: u8) -> SecretKey {
-        SecretKey::from_seed(&[seed; 32])
-    }
-
-    /// Derive a deterministic synthetic public key from a small seed byte.
-    fn synthetic_pk(seed: u8) -> PublicKey {
-        synthetic_sk(seed).public_key()
-    }
-
-    /// Build a CLVM condition list: ((opcode arg1 arg2 ...) ...)
-    fn build_conditions(a: &mut Allocator, conditions: &[Condition]) -> NodePtr {
-        let nil = a.nil();
-        let mut cond_list = nil;
-        for (opcode, args) in conditions.iter().rev() {
-            // Build (opcode arg1 arg2 ...) from the tail back.
-            let mut cond = nil;
-            for arg in args.iter().rev() {
-                let arg_node = a.new_atom(arg).expect("atom");
-                cond = a.new_pair(arg_node, cond).expect("pair");
-            }
-            // Canonical opcode atom: one byte for small opcodes.
-            let op_node = if *opcode & RAW_TWO_BYTE != 0 {
-                a.new_atom(&[0, (*opcode & 0xff) as u8]).expect("opcode atom")
-            } else if *opcode < 256 {
-                a.new_atom(&[*opcode as u8]).expect("opcode atom")
-            } else {
-                a.new_atom(&opcode.to_be_bytes()).expect("opcode atom")
-            };
-            let cond = a.new_pair(op_node, cond).expect("cond pair");
-            cond_list = a.new_pair(cond, cond_list).expect("list pair");
-        }
-        cond_list
-    }
-
-    /// Build a standard-p2 puzzle reveal currying in `synthetic_key`, plus a
-    /// solution whose delegated puzzle emits exactly `conditions`.
-    ///
-    /// The standard p2 solution is `(original_public_key delegated_puzzle
-    /// delegated_solution)`. With `original_public_key = ()` the puzzle takes the
-    /// delegated-spend branch `(a delegated_puzzle delegated_solution)`, so a
-    /// delegated puzzle of `(q . conditions)` returns `conditions` verbatim.
-    fn make_standard_spend(
-        parent_coin_id: Bytes32,
-        synthetic_key: PublicKey,
-        amount: u64,
-        conditions: &[Condition],
-    ) -> CoinSpend {
-        let mut a = Allocator::new();
-
-        // Puzzle reveal: curry synthetic_key into the standard p2 program.
-        let p2_node = node_from_bytes(&mut a, &P2_DELEGATED_PUZZLE_OR_HIDDEN_PUZZLE)
-            .expect("p2 program deserializes");
-        let curried = CurriedProgram {
-            program: p2_node,
-            args: StandardArgs { synthetic_key },
-        };
-        let puzzle_node = curried.to_clvm(&mut a).expect("curry standard p2");
-        let puzzle_bytes = node_to_bytes(&a, puzzle_node).expect("serialize puzzle");
-        let puzzle_hash: Bytes32 = clvm_utils::tree_hash(&a, puzzle_node).into();
-        let puzzle_reveal = Program::from(puzzle_bytes);
-
-        let nil = a.nil();
-        let cond_list = build_conditions(&mut a, conditions);
-
-        // delegated_puzzle = (q . conditions) = (1 . conditions)
-        let q_node = a.one();
-        let delegated_puzzle = a.new_pair(q_node, cond_list).expect("delegated puzzle");
-        // solution = (original_public_key=() delegated_puzzle delegated_solution=())
-        let sol = a.new_pair(nil, nil).expect("sol3");
-        let sol = a.new_pair(delegated_puzzle, sol).expect("sol2");
-        let sol = a.new_pair(nil, sol).expect("sol1");
-        let solution_bytes = node_to_bytes(&a, sol).expect("serialize solution");
-        let solution = Program::from(solution_bytes);
-
-        let coin = Coin {
-            parent_coin_info: parent_coin_id,
-            puzzle_hash,
-            amount,
-        };
-        CoinSpend::new(coin, puzzle_reveal, solution)
-    }
-
-    /// Build a spend that is NOT an eligible spend: its puzzle is the bare
-    /// quoted condition list `(q . conditions)` (no standard puzzle, no key),
-    /// with solution `()`. Running it outputs exactly `conditions`.
-    fn make_non_eligible_spend(
-        parent_coin_id: Bytes32,
-        amount: u64,
-        conditions: &[Condition],
-    ) -> CoinSpend {
-        let mut a = Allocator::new();
-        let cond_list = build_conditions(&mut a, conditions);
-        let q_node = a.one();
-        let puzzle_node = a.new_pair(q_node, cond_list).expect("quoted puzzle");
-        let puzzle_bytes = node_to_bytes(&a, puzzle_node).expect("serialize puzzle");
-        let puzzle_hash: Bytes32 = clvm_utils::tree_hash(&a, puzzle_node).into();
-        let nil = a.nil();
-        let solution_bytes = node_to_bytes(&a, nil).expect("serialize solution");
-
-        let coin = Coin {
-            parent_coin_info: parent_coin_id,
-            puzzle_hash,
-            amount,
-        };
-        CoinSpend::new(coin, Program::from(puzzle_bytes), Program::from(solution_bytes))
-    }
-
-    /// Convenience: a single opcode-64 ASSERT_CONCURRENT_SPEND on `asserted`.
-    fn op64(asserted: &Bytes32) -> Condition {
-        (64u16, vec![asserted.as_ref().to_vec()])
-    }
-
-    /// Opcode 64 encoded as the two-byte atom `0x0040`, asserting `asserted`.
-    fn op64_two_byte(asserted: &Bytes32) -> Condition {
-        (RAW_TWO_BYTE | 64, vec![asserted.as_ref().to_vec()])
-    }
-
-    /// Convenience: a CREATE_COIN (opcode 51) condition.
-    fn create_coin(puzzle_hash: &[u8; 32], amount: u64) -> Condition {
-        let amount_atom: Vec<u8> = {
-            let be = amount.to_be_bytes();
-            let first = be.iter().position(|&b| b != 0).unwrap_or(be.len());
-            let mut v = be[first..].to_vec();
-            // CLVM integers are signed: keep the value positive.
-            if v.first().is_some_and(|b| b & 0x80 != 0) {
-                v.insert(0, 0);
-            }
-            v
-        };
-        (51u16, vec![puzzle_hash.to_vec(), amount_atom])
-    }
-
-    /// The coin ID a standard spend of `pk` with this parent and amount has.
-    /// Coin IDs do not depend on the conditions, so tests learn them first and
-    /// then build the spends that assert them.
-    fn standard_coin_id(parent: Bytes32, pk: PublicKey, amount: u64) -> Bytes32 {
-        make_standard_spend(parent, pk, amount, &[]).coin.coin_id()
-    }
 
     /// The tweak point CHIP-0057 defines for a group, computed independently of
     /// `group_spends`: T = input_hash(min coin id, A_sum) * A_sum.
@@ -757,7 +768,7 @@ mod tests {
         assert_eq!(parse_opcode(&a, two_byte, flags), None);
 
         // And the list walker: of these four conditions only the first is an
-        // assertion of `id`.
+        // assertion of `id`, and the fourth, (51 id 1), is a child of amount 1.
         let id = Bytes32::from([0x5au8; 32]);
         let conditions = [
             op64(&id),
@@ -766,7 +777,21 @@ mod tests {
             (51u16, vec![id.as_ref().to_vec(), vec![1]]),
         ];
         let list = build_conditions(&mut a, &conditions);
-        assert_eq!(parse_concurrent_spend_assertions(&a, list), vec![id]);
+        let coin_id = Bytes32::from([0x11u8; 32]);
+        let puzzle_hash = Bytes32::from([0x22u8; 32]);
+        let parsed = parse_spend_conditions(&a, list, &coin_id, &puzzle_hash);
+        assert_eq!(parsed.asserted_concurrent, vec![id]);
+        assert_eq!(parsed.children.len(), 1);
+        let child = &parsed.children[0];
+        assert_eq!(child.puzzle_hash, id);
+        assert_eq!(child.amount, 1);
+        assert_eq!(child.parent_coin_id, coin_id);
+        assert_eq!(
+            child.coin_id,
+            Coin { parent_coin_info: coin_id, puzzle_hash: id, amount: 1 }.coin_id()
+        );
+        assert!(parsed.puzzle_announcements.is_empty());
+        assert!(parsed.asserted_puzzle_announcements.is_empty());
     }
 
     #[test]
@@ -1229,5 +1254,834 @@ mod tests {
             hex::encode(tv4_min.as_ref()),
             "209bb03a4cd165785e6149bc6dcb27e35829006f02ec927ab5a20521fd27d21a"
         );
+    }
+
+    /// Vector 9 end to end on the server side (CHIP-0057 "Extension to
+    /// CATs"): a CAT coin spent alone with the vector's input key and asset is
+    /// an eligible spend, forms a single-input spend group, creates its output
+    /// as wrap(W, p), gives the block the vector's wrapper list, and the
+    /// payment is found at k = 0 under that list and missed without it.
+    ///
+    /// The coin ID here is the fixture's, not the vector's (the vector's
+    /// parent is not recorded), so the tweak point is checked against the
+    /// CHIP's formula; sp-client's test reproduces the vector's own tweak
+    /// point.
+    #[test]
+    fn test_vector_9_cat_payment_end_to_end() {
+        // 1. The vector.
+        let v = vector("vector_9_cat_payment");
+        let input = &v["inputs"][0];
+        let w = wrapper_json(&input["wrapper"]);
+        let a_pk = pk_hex(&input["synthetic_pk"]);
+        let a_sk = sk_hex(&input["synthetic_sk"]);
+        let out = &v["outputs"][0];
+        let recipient = &out["recipient"];
+        let scan_sk = sk_hex(&recipient["scan_sk"]);
+        let scan_pk = pk_hex(&recipient["scan_pk"]);
+        let spend_pk = pk_hex(&recipient["spend_pk"]);
+        let address_spend_pk = pk_hex(&recipient["address_spend_pk"]);
+        let amount = out["amount"].as_u64().expect("amount");
+        assert_eq!(amount, 1000);
+
+        // 2. The coin ID first, then the bare payment hash p.
+        let parent_parent = Bytes32::from([0x99u8; 32]);
+        let id = cat_coin_id(parent_parent, w.asset_id, a_pk, amount);
+        let id_bytes: [u8; 32] = id.to_bytes();
+        let a_sum = aggregate_sender_sks(&[&a_sk]);
+        let paid = create_silent_payment_outputs(&a_sum, &[&id_bytes], &[(scan_pk, address_spend_pk)])
+            .expect("payment derives");
+        let p = paid[0].1;
+
+        // 3. The CAT spend is eligible, with the vector's key and wrapper.
+        let spend = make_cat_spend(parent_parent, w.asset_id, a_pk, amount, &[create_coin(&p, amount)]);
+        assert_eq!(spend.coin.coin_id(), id);
+        assert_eq!(layers::eligible_spend(&spend), Some((a_pk, Some(w))));
+
+        // 4. One single-input group; its output is the wrapped coin.
+        let block = group_spends(900, Bytes32::from([0x0au8; 32]), std::slice::from_ref(&spend));
+        assert_eq!(block.groups.len(), 1);
+        assert_eq!(block.groups[0].coin_ids, vec![id]);
+        assert_eq!(block.groups[0].tweak_point, Some(expected_tweak(&[id], &[a_pk])));
+        assert_eq!(block.outputs.len(), 1);
+        assert_eq!(block.outputs[0].puzzle_hash.to_bytes(), w.wrap(&p));
+        assert_eq!(block.outputs[0].amount, amount);
+        assert_eq!(block.outputs[0].parent_coin_id, id);
+
+        // 5. The block's wrapper list is the vector's.
+        let wrappers = block_wrappers(std::slice::from_ref(&spend));
+        let json_list: Vec<Wrapper> = v["wrapper_list"]
+            .as_array()
+            .expect("wrapper_list")
+            .iter()
+            .map(wrapper_json)
+            .collect();
+        assert_eq!(wrappers, json_list);
+
+        // 6. Found at k = 0 under the list, bare puzzle hash p; missed without it.
+        let tweak = block.groups[0].tweak_point.unwrap();
+        let index = OutputIndex::new(&[block.outputs[0].puzzle_hash.to_bytes()]);
+        let hits = scan_tweak_point_wrapped(&scan_sk, &spend_pk, &tweak, &index, &wrappers, &[]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].k, 0);
+        assert_eq!(hits[0].label, None);
+        assert_eq!(hits[0].wrapper, Some(w));
+        assert_eq!(hits[0].puzzle_hash, p);
+        assert!(scan_tweak_point_wrapped(&scan_sk, &spend_pk, &tweak, &index, &[], &[]).is_empty());
+
+        // 7. The vector's own wrapped hash.
+        assert_eq!(w.wrap(&hex32(&out["puzzle_hash"])), hex32(&out["wrapped_puzzle_hash"]));
+    }
+
+    /// Vector 10 on the server side (CHIP-0057 "Spend Groups across Assets"):
+    /// an XCH coin and a CAT coin with the vector's input keys and asset,
+    /// bound by a two-way ASSERT_CONCURRENT_SPEND cycle, form one multi-input
+    /// spend group whose member wrappers are [none, W] and whose key sum is
+    /// the vector's a_sum_pk. The block record carries the vector's wrapper
+    /// list, and the group's tweak point finds the CAT payment at k = 0 and
+    /// the XCH payment at k = 1 under it, and nothing without it.
+    ///
+    /// The coin IDs are the fixtures' (the vector's parents are not
+    /// recorded), so the tweak point is checked against the CHIP's formula.
+    #[test]
+    fn test_vector_10_mixed_xch_cat_cycle_is_one_group() {
+        // 1. The vector: A0 (XCH), A1 and W (CAT), one recipient.
+        let v = vector("vector_10_mixed_xch_cat_group");
+        let (in0, in1) = (&v["inputs"][0], &v["inputs"][1]);
+        assert!(in0["wrapper"].is_null());
+        let a0 = pk_hex(&in0["synthetic_pk"]);
+        let s0 = sk_hex(&in0["synthetic_sk"]);
+        let a1 = pk_hex(&in1["synthetic_pk"]);
+        let s1 = sk_hex(&in1["synthetic_sk"]);
+        let w = wrapper_json(&in1["wrapper"]);
+        let recipient = &v["outputs"][0]["recipient"];
+        let scan_sk = sk_hex(&recipient["scan_sk"]);
+        let scan_pk = pk_hex(&recipient["scan_pk"]);
+        let spend_pk = pk_hex(&recipient["spend_pk"]);
+        let address_spend_pk = pk_hex(&recipient["address_spend_pk"]);
+        assert_eq!(v["outputs"][0]["k"], 0);
+        assert_eq!(v["outputs"][0]["amount"], 1000);
+        assert_eq!(wrapper_json(&v["outputs"][0]["wrapper"]), w);
+        assert_eq!(v["outputs"][1]["k"], 1);
+        assert_eq!(v["outputs"][1]["amount"], 2000);
+        assert!(v["outputs"][1]["wrapper"].is_null());
+
+        // 2. The coin IDs first.
+        let parent0 = Bytes32::from([0xa0u8; 32]);
+        let parent_parent1 = Bytes32::from([0xa1u8; 32]);
+        let id0 = standard_coin_id(parent0, a0, 2000);
+        let id1 = cat_coin_id(parent_parent1, w.asset_id, a1, 1000);
+
+        // 3. The two payments to one scan key: k = 0 and k = 1.
+        let a_sum_sk = aggregate_sender_sks(&[&s0, &s1]);
+        let (id0_bytes, id1_bytes) = (id0.to_bytes(), id1.to_bytes());
+        let paid = create_silent_payment_outputs(
+            &a_sum_sk,
+            &[&id0_bytes, &id1_bytes],
+            &[(scan_pk, address_spend_pk), (scan_pk, address_spend_pk)],
+        )
+        .expect("payments derive");
+        let (p0, p1) = (paid[0].1, paid[1].1);
+
+        // 4. The XCH coin pays p1 bare, the CAT coin pays p0 in the CAT.
+        let xch = make_standard_spend(parent0, a0, 2000, &[op64(&id1), create_coin(&p1, 2000)]);
+        let cat = make_cat_spend(
+            parent_parent1,
+            w.asset_id,
+            a1,
+            1000,
+            &[op64(&id0), create_coin(&p0, 1000)],
+        );
+        assert_eq!(xch.coin.coin_id(), id0);
+        assert_eq!(cat.coin.coin_id(), id1);
+
+        // 5. The block record.
+        let block = group_spends(910, Bytes32::from([0x0bu8; 32]), &[xch, cat]);
+
+        // Two single-input groups and one multi-input group.
+        assert_eq!(block.groups.len(), 3);
+        let singles = single_groups(&block);
+        assert_eq!(singles.len(), 2);
+        assert_eq!(singles[0].spend_indices, vec![0]);
+        assert_eq!(singles[0].member_wrappers, vec![None]);
+        assert_eq!(singles[1].spend_indices, vec![1]);
+        assert_eq!(singles[1].member_wrappers, vec![Some(w)]);
+        let multi = multi_groups(&block);
+        assert_eq!(multi.len(), 1);
+        let group = multi[0];
+        assert_eq!(group.spend_indices, vec![0, 1]);
+        assert_eq!(group.member_wrappers, vec![None, Some(w)]);
+        let mut ids = vec![id0, id1];
+        ids.sort();
+        assert_eq!(group.coin_ids, ids);
+        // The key sum does not depend on the coin IDs: it is the vector's.
+        assert_eq!(group.a_sum, pk_hex(&v["a_sum_pk"]));
+        assert_eq!(group.tweak_point, Some(expected_tweak(&[id0, id1], &[a0, a1])));
+
+        // The wrapper list is the vector's.
+        let json_list: Vec<Wrapper> = v["wrapper_list"]
+            .as_array()
+            .expect("wrapper_list")
+            .iter()
+            .map(wrapper_json)
+            .collect();
+        assert_eq!(block.wrappers, vec![w]);
+        assert_eq!(block.wrappers, json_list);
+
+        // The block's outputs: p1 bare from the XCH coin, wrap(W, p0) from the CAT.
+        assert_eq!(block.outputs.len(), 2);
+        assert_eq!(block.outputs[0].puzzle_hash.to_bytes(), p1);
+        assert_eq!(block.outputs[0].amount, 2000);
+        assert_eq!(block.outputs[0].parent_coin_id, id0);
+        assert_eq!(block.outputs[1].puzzle_hash.to_bytes(), w.wrap(&p0));
+        assert_eq!(block.outputs[1].amount, 1000);
+        assert_eq!(block.outputs[1].parent_coin_id, id1);
+
+        // Group outputs: both children for the multi group, each own child
+        // for the single groups.
+        let output_ids = |g: &SpendGroup| g.outputs.iter().map(|o| o.coin_id).collect::<Vec<_>>();
+        assert_eq!(output_ids(group), vec![block.outputs[0].coin_id, block.outputs[1].coin_id]);
+        assert_eq!(output_ids(singles[0]), vec![block.outputs[0].coin_id]);
+        assert_eq!(output_ids(singles[1]), vec![block.outputs[1].coin_id]);
+
+        // 6. Scanning under the block's wrapper list: the CAT payment at
+        // k = 0, the XCH payment at k = 1. Without the list: nothing.
+        let puzzle_hashes: Vec<[u8; 32]> =
+            block.outputs.iter().map(|o| o.puzzle_hash.to_bytes()).collect();
+        let index = OutputIndex::new(&puzzle_hashes);
+        let tweak = group.tweak_point.unwrap();
+        let hits =
+            scan_tweak_point_wrapped(&scan_sk, &spend_pk, &tweak, &index, &block.wrappers, &[]);
+        assert_eq!(
+            hits.iter().map(|h| (h.k, h.wrapper)).collect::<Vec<_>>(),
+            vec![(0, Some(w)), (1, None)]
+        );
+        assert_eq!(hits[0].puzzle_hash, p0);
+        assert_eq!(hits[1].puzzle_hash, p1);
+        assert!(scan_tweak_point_wrapped(&scan_sk, &spend_pk, &tweak, &index, &[], &[]).is_empty());
+
+        // The single-input groups' tweak points find nothing.
+        for single in singles {
+            let t = single.tweak_point.unwrap();
+            assert!(
+                scan_tweak_point_wrapped(&scan_sk, &spend_pk, &t, &index, &block.wrappers, &[])
+                    .is_empty()
+            );
+        }
+    }
+
+    // --- Groups across assets (CHIP-0057 "Spend Groups across Assets") ---
+
+    /// The serialized empty atom: a nil CLVM solution.
+    const NIL_SOLUTION: &[u8] = &[0x80];
+
+    /// The quoted puzzle `(q . conditions)`, serialized: it outputs exactly
+    /// `conditions` whatever its solution.
+    fn quoted_conditions_program(conditions: &[Condition]) -> Program {
+        let mut a = Allocator::new();
+        let list = build_conditions(&mut a, conditions);
+        let q = a.one();
+        let puzzle = a.new_pair(q, list).expect("quoted puzzle");
+        Program::from(clvmr::serde::node_to_bytes(&a, puzzle).expect("serialize"))
+    }
+
+    /// The coin ID of [`make_revocable_cat_spend`] with these arguments, from
+    /// wrap(revocable(asset, hidden), standard puzzle hash of `key`).
+    fn revocable_cat_coin_id(
+        parent_parent: Bytes32,
+        asset_id: [u8; 32],
+        hidden: [u8; 32],
+        key: PublicKey,
+        amount: u64,
+    ) -> Bytes32 {
+        let puzzle_hash: Bytes32 = Wrapper::revocable(asset_id, hidden)
+            .wrap(&standard_puzzle_hash(key).to_bytes())
+            .into();
+        let parent = Coin { parent_coin_info: parent_parent, puzzle_hash, amount };
+        Coin { parent_coin_info: parent.coin_id(), puzzle_hash, amount }.coin_id()
+    }
+
+    /// Every detection of every tweak point of the block, under its wrapper
+    /// list: (group position, k, wrapper, bare puzzle hash).
+    fn scan_all_groups(
+        block: &GroupedBlock,
+        scan_sk: &SecretKey,
+        spend_pk: &PublicKey,
+    ) -> Vec<(usize, u32, Option<Wrapper>, [u8; 32])> {
+        let puzzle_hashes: Vec<[u8; 32]> =
+            block.outputs.iter().map(|o| o.puzzle_hash.to_bytes()).collect();
+        let index = OutputIndex::new(&puzzle_hashes);
+        let mut found = Vec::new();
+        for (i, group) in block.groups.iter().enumerate() {
+            let tweak = group.tweak_point.unwrap();
+            for hit in
+                scan_tweak_point_wrapped(scan_sk, spend_pk, &tweak, &index, &block.wrappers, &[])
+            {
+                found.push((i, hit.k, hit.wrapper, hit.puzzle_hash));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn test_cycle_through_non_eligible_cat_binds_nothing() {
+        // Required Behavior (Scanning with CATs): "A wallet's cycle that
+        // passes through a coin that is not an eligible spend binds nothing:
+        // each eligible coin is its own spend group, a payment derived from
+        // the one coin that creates it is found, and the same payment derived
+        // from both eligible coins together is not."
+        //
+        // a (XCH, eligible) -> n (cat_v2 around a quoted-conditions inner
+        // puzzle: not eligible) -> b (CAT, eligible) -> a.
+        let asset_n = [0x77u8; 32];
+        let asset_b = [0x33u8; 32];
+        let (w_n, w_b) = (Wrapper::cat(asset_n), Wrapper::cat(asset_b));
+        let sk_a = synthetic_sk(81);
+        let sk_b = synthetic_sk(82);
+        let (pk_a, pk_b) = (sk_a.public_key(), sk_b.public_key());
+        let parent_a = Bytes32::from([0x81u8; 32]);
+        let parent_parent_b = Bytes32::from([0x82u8; 32]);
+        let parent_parent_n = Bytes32::from([0x83u8; 32]);
+        let id_a = standard_coin_id(parent_a, pk_a, 3000);
+        let id_b = cat_coin_id(parent_parent_b, asset_b, pk_b, 1000);
+
+        // n asserts b; its ring balances with one child of its whole amount.
+        let n_inner = quoted_conditions_program(&[op64(&id_b), create_coin(&[0xcd; 32], 400)]);
+        let spend_n = make_cat_spend_with_inner(parent_parent_n, asset_n, n_inner, NIL_SOLUTION, 400);
+        run_spend(&spend_n);
+        let id_n = spend_n.coin.coin_id();
+        assert_eq!(layers::eligible_spend(&spend_n), None, "n must not be an eligible spend");
+        assert_eq!(layers::coin_wrapper(&spend_n), Some(w_n));
+
+        // The recipient, a payment derived from b alone and one derived from
+        // a and b together; b creates both in its CAT.
+        let scan_sk = synthetic_sk(84);
+        let spend_pk = synthetic_pk(85);
+        let recipient = [(scan_sk.public_key(), spend_pk)];
+        let id_b_bytes = id_b.to_bytes();
+        let id_a_bytes = id_a.to_bytes();
+        let p_alone = create_silent_payment_outputs(
+            &aggregate_sender_sks(&[&sk_b]),
+            &[&id_b_bytes],
+            &recipient,
+        )
+        .unwrap()[0]
+            .1;
+        let p_both = create_silent_payment_outputs(
+            &aggregate_sender_sks(&[&sk_a, &sk_b]),
+            &[&id_a_bytes, &id_b_bytes],
+            &recipient,
+        )
+        .unwrap()[0]
+            .1;
+
+        let spend_a = make_standard_spend(parent_a, pk_a, 3000, &[op64(&id_n)]);
+        let spend_b = make_cat_spend(
+            parent_parent_b,
+            asset_b,
+            pk_b,
+            1000,
+            &[op64(&id_a), create_coin(&p_alone, 600), create_coin(&p_both, 400)],
+        );
+        let spends = [spend_a, spend_n, spend_b];
+        let block = group_spends(920, Bytes32::from([0x0cu8; 32]), &spends);
+
+        // No multi-input group: a and b are single groups; n is in none.
+        assert!(multi_groups(&block).is_empty(), "a cycle through n binds nothing");
+        assert_eq!(block.groups.len(), 2);
+        assert_eq!(block.groups[0].spend_indices, vec![0]);
+        assert_eq!(block.groups[0].member_wrappers, vec![None]);
+        assert_eq!(block.groups[1].spend_indices, vec![2]);
+        assert_eq!(block.groups[1].member_wrappers, vec![Some(w_b)]);
+        for group in &block.groups {
+            assert!(!group.coin_ids.contains(&id_n));
+        }
+
+        // n's and b's wrappers, in the CHIP order (by asset ID).
+        assert_eq!(block.wrappers, vec![w_b, w_n]);
+        assert_eq!(block.wrappers, block_wrappers(&spends));
+
+        // Found from b alone (its own group, k = 0, under W_b); the payment
+        // derived from a and b together is found by no tweak point.
+        assert_eq!(scan_all_groups(&block, &scan_sk, &spend_pk), vec![(1, 0, Some(w_b), p_alone)]);
+        assert!(block.outputs.iter().any(|o| o.puzzle_hash.to_bytes() == w_b.wrap(&p_both)));
+    }
+
+    #[test]
+    fn test_cat_only_cycle_is_one_group() {
+        // Two CAT coins of different assets in a two-way cycle are one group.
+        let (asset_a, asset_b) = ([0x5au8; 32], [0x5bu8; 32]);
+        let (w_a, w_b) = (Wrapper::cat(asset_a), Wrapper::cat(asset_b));
+        let (pk_a, pk_b) = (synthetic_pk(91), synthetic_pk(92));
+        let (pp_a, pp_b) = (Bytes32::from([0x91u8; 32]), Bytes32::from([0x92u8; 32]));
+        let id_a = cat_coin_id(pp_a, asset_a, pk_a, 700);
+        let id_b = cat_coin_id(pp_b, asset_b, pk_b, 800);
+        let spend_a = make_cat_spend(pp_a, asset_a, pk_a, 700, &[op64(&id_b), create_coin(&[0xe1; 32], 700)]);
+        let spend_b = make_cat_spend(pp_b, asset_b, pk_b, 800, &[op64(&id_a), create_coin(&[0xe2; 32], 800)]);
+        let spends = [spend_a, spend_b];
+        let block = group_spends(930, Bytes32::from([0x0du8; 32]), &spends);
+
+        let multi = multi_groups(&block);
+        assert_eq!(multi.len(), 1);
+        assert_eq!(multi[0].spend_indices, vec![0, 1]);
+        assert_eq!(multi[0].member_wrappers, vec![Some(w_a), Some(w_b)]);
+        assert_eq!(multi[0].a_sum, &pk_a + &pk_b);
+        assert_eq!(multi[0].tweak_point, Some(expected_tweak(&[id_a, id_b], &[pk_a, pk_b])));
+        assert_eq!(single_groups(&block).len(), 2);
+        assert_eq!(block.wrappers, vec![w_a, w_b]);
+        assert_eq!(block.wrappers, block_wrappers(&spends));
+        assert_eq!(
+            multi[0].outputs.iter().map(|o| o.puzzle_hash.to_bytes()).collect::<Vec<_>>(),
+            vec![w_a.wrap(&[0xe1; 32]), w_b.wrap(&[0xe2; 32])]
+        );
+    }
+
+    #[test]
+    fn test_revocable_cat_member_joins_group_and_output_keeps_layer() {
+        // Required Behavior (Sending with CATs): "A revocable CAT spent on the
+        // holder's path is an eligible spend, its key read from the holder
+        // puzzle revealed in the solution, and its output keeps the
+        // revocation layer." In a two-way cycle with an XCH coin it is a
+        // member of one group.
+        let asset = [0x6au8; 32];
+        let hidden = [0x6bu8; 32];
+        let w_rev = Wrapper::revocable(asset, hidden);
+        let sk_x = synthetic_sk(101);
+        let sk_r = synthetic_sk(102);
+        let (pk_x, pk_r) = (sk_x.public_key(), sk_r.public_key());
+        let parent_x = Bytes32::from([0xa5u8; 32]);
+        let pp_r = Bytes32::from([0xa6u8; 32]);
+        let id_x = standard_coin_id(parent_x, pk_x, 5000);
+        let id_r = revocable_cat_coin_id(pp_r, asset, hidden, pk_r, 1200);
+
+        let scan_sk = synthetic_sk(103);
+        let spend_pk = synthetic_pk(104);
+        let (id_x_bytes, id_r_bytes) = (id_x.to_bytes(), id_r.to_bytes());
+        let p = create_silent_payment_outputs(
+            &aggregate_sender_sks(&[&sk_x, &sk_r]),
+            &[&id_x_bytes, &id_r_bytes],
+            &[(scan_sk.public_key(), spend_pk)],
+        )
+        .unwrap()[0]
+            .1;
+
+        let spend_x = make_standard_spend(parent_x, pk_x, 5000, &[op64(&id_r)]);
+        let spend_r = make_revocable_cat_spend(
+            pp_r,
+            asset,
+            hidden,
+            pk_r,
+            pk_r,
+            1200,
+            &[],
+            &[op64(&id_x), create_coin(&p, 1200)],
+        );
+        assert_eq!(spend_r.coin.coin_id(), id_r);
+        assert_eq!(layers::eligible_spend(&spend_r), Some((pk_r, Some(w_rev))));
+
+        let spends = [spend_x, spend_r];
+        let block = group_spends(940, Bytes32::from([0x0eu8; 32]), &spends);
+        let multi = multi_groups(&block);
+        assert_eq!(multi.len(), 1);
+        assert_eq!(multi[0].spend_indices, vec![0, 1]);
+        assert_eq!(multi[0].member_wrappers, vec![None, Some(w_rev)]);
+        assert_eq!(multi[0].a_sum, &pk_x + &pk_r);
+        assert_eq!(block.wrappers, vec![w_rev]);
+
+        // The output keeps the revocation layer: wrap(revocable(asset, hidden), p).
+        assert_eq!(block.outputs.len(), 1);
+        assert_eq!(block.outputs[0].puzzle_hash.to_bytes(), w_rev.wrap(&p));
+        assert_ne!(w_rev.wrap(&p), Wrapper::cat(asset).wrap(&p));
+        assert_eq!(block.outputs[0].parent_coin_id, id_r);
+
+        // Found from the multi group, k = 0, under the revocable wrapper.
+        let multi_pos = block.groups.iter().position(|g| g.spend_indices.len() == 2).unwrap();
+        assert_eq!(scan_all_groups(&block, &scan_sk, &spend_pk), vec![(multi_pos, 0, Some(w_rev), p)]);
+    }
+
+    #[test]
+    fn test_xch_only_block_has_no_wrappers_and_unchanged_outputs() {
+        // Required Behavior (Compatibility): a block whose eligible spends are
+        // all XCH has the groups, tweak points and outputs of the core
+        // protocol; no member has a wrapper and the wrapper list is empty.
+        let parent = Bytes32::from([0xb1u8; 32]);
+        let pks: Vec<PublicKey> = (0..3).map(|i| synthetic_pk(111 + i)).collect();
+        let amounts = [1000u64, 2000, 3000];
+        let ids: Vec<Bytes32> =
+            (0..3).map(|i| standard_coin_id(parent, pks[i], amounts[i])).collect();
+        let created: [Vec<([u8; 32], u64)>; 3] = [
+            vec![([0xc1; 32], 10), ([0xc2; 32], 20)],
+            vec![([0xc3; 32], 30)],
+            vec![([0xc4; 32], 40), ([0xc1; 32], 50)],
+        ];
+        let binds = [vec![op64(&ids[1])], vec![op64(&ids[0])], vec![]];
+        let spends: Vec<CoinSpend> = (0..3)
+            .map(|i| {
+                let mut conditions = binds[i].clone();
+                conditions.extend(created[i].iter().map(|(ph, amt)| create_coin(ph, *amt)));
+                make_standard_spend(parent, pks[i], amounts[i], &conditions)
+            })
+            .collect();
+        let block = group_spends(950, Bytes32::from([0x0fu8; 32]), &spends);
+
+        // The children each spend creates, in spend order.
+        let children: Vec<Vec<(Bytes32, Bytes32, u64)>> = (0..3)
+            .map(|i| {
+                created[i]
+                    .iter()
+                    .map(|(ph, amt)| {
+                        let ph = Bytes32::from(*ph);
+                        let coin = Coin { parent_coin_info: ids[i], puzzle_hash: ph, amount: *amt };
+                        (coin.coin_id(), ph, *amt)
+                    })
+                    .collect()
+            })
+            .collect();
+        let view = |outputs: &[OutputCoin]| -> Vec<(Bytes32, Bytes32, u64)> {
+            outputs.iter().map(|o| (o.coin_id, o.puzzle_hash, o.amount)).collect()
+        };
+        assert_eq!(view(&block.outputs), children.concat());
+        for (o, i) in block.outputs.iter().zip([0usize, 0, 1, 2, 2]) {
+            assert_eq!(o.parent_coin_id, ids[i]);
+        }
+
+        assert!(block.wrappers.is_empty());
+        assert!(block_wrappers(&spends).is_empty());
+        assert_eq!(block.groups.len(), 4);
+        for group in &block.groups {
+            assert_eq!(group.member_wrappers, vec![None; group.spend_indices.len()]);
+            let expected: Vec<_> =
+                group.spend_indices.iter().flat_map(|&i| children[i].clone()).collect();
+            assert_eq!(view(&group.outputs), expected);
+        }
+        assert_eq!(
+            tweak_bytes(&block),
+            vec![
+                expected_tweak(&[ids[0]], &[pks[0]]).to_bytes(),
+                expected_tweak(&[ids[1]], &[pks[1]]).to_bytes(),
+                expected_tweak(&[ids[2]], &[pks[2]]).to_bytes(),
+                expected_tweak(&[ids[0], ids[1]], &[pks[0], pks[1]]).to_bytes(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_grouped_block_wrappers_equal_block_wrappers() {
+        // GroupedBlock.wrappers is block_wrappers of the block's spends: a
+        // plain CAT (eligible), a settlement CAT (not eligible, but listed)
+        // and an XCH coin. The settlement CAT is in no group.
+        use chia_puzzles::SETTLEMENT_PAYMENT;
+        let (asset_plain, asset_settle) = ([0x55u8; 32], [0x22u8; 32]);
+        let pk_cat = synthetic_pk(121);
+        let pk_x = synthetic_pk(122);
+        let cat = make_cat_spend(
+            Bytes32::from([0xc5u8; 32]),
+            asset_plain,
+            pk_cat,
+            900,
+            &[create_coin(&[0xf1; 32], 900)],
+        );
+        let settlement = make_cat_spend_with_inner(
+            Bytes32::from([0xc6u8; 32]),
+            asset_settle,
+            Program::from(SETTLEMENT_PAYMENT.to_vec()),
+            NIL_SOLUTION,
+            100,
+        );
+        let id_settlement = settlement.coin.coin_id();
+        assert_eq!(layers::eligible_spend(&settlement), None);
+        let xch = make_standard_spend(Bytes32::from([0xc7u8; 32]), pk_x, 50, &[]);
+        let spends = [cat, settlement, xch];
+        let block = group_spends(960, Bytes32::from([0x10u8; 32]), &spends);
+
+        assert_eq!(block.wrappers, block_wrappers(&spends));
+        assert_eq!(block.wrappers, vec![Wrapper::cat(asset_settle), Wrapper::cat(asset_plain)]);
+        assert_eq!(block.groups.len(), 2);
+        for group in &block.groups {
+            assert!(!group.coin_ids.contains(&id_settlement));
+            assert!(!group.spend_indices.contains(&1));
+        }
+        assert_eq!(block.groups[0].member_wrappers, vec![Some(Wrapper::cat(asset_plain))]);
+        assert_eq!(block.groups[1].member_wrappers, vec![None]);
+    }
+
+    // --- The cut-through association (CHIP-0057 Appendix A, "Payments
+    // through Settlement Coins") ---
+
+    /// sha256(prefix || message): a puzzle announcement ID (prefix = the
+    /// announcing coin's puzzle hash) or a coin announcement ID (prefix = its
+    /// coin ID).
+    fn announcement_id(prefix: &[u8], message: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(prefix);
+        hasher.update(message);
+        hasher.finalize().into()
+    }
+
+    /// The serialized notarized payment of a settlement vector's first entry.
+    fn notarized_payment(v: &serde_json::Value) -> Vec<u8> {
+        let hex_str = v["notarized_payments"][0]["notarized_payment"]
+            .as_str()
+            .expect("notarized_payment");
+        hex::decode(hex_str).expect("hex")
+    }
+
+    fn output_puzzle_hashes(outputs: &[OutputCoin]) -> Vec<[u8; 32]> {
+        outputs.iter().map(|o| o.puzzle_hash.to_bytes()).collect()
+    }
+
+    fn output_coin_ids(outputs: &[OutputCoin]) -> Vec<Bytes32> {
+        outputs.iter().map(|o| o.coin_id).collect()
+    }
+
+    #[test]
+    fn test_cut_through_vector_13_taker_settlement_child() {
+        // The taker gives a CAT from one coin and is paid XCH through the
+        // bare settlement coin, whose puzzle announcement the taker's coin
+        // asserts. The settlement child belongs to the taker's group outputs.
+        let v = vector("vector_13_taker_silent_offer");
+        let input = &v["inputs"][0];
+        let a = pk_hex(&input["synthetic_pk"]);
+        let w = wrapper_json(&input["wrapper"]);
+        let np = &v["notarized_payments"][0];
+        assert!(np["wrapper"].is_null(), "the taker is paid through a bare settlement coin");
+        let assertion = hex32(&v["assertions"][0]);
+        assert_eq!(hex32(&np["announcement"]), assertion);
+        let (settled, change) = (&v["outputs"][0], &v["outputs"][1]);
+        assert_eq!(settled["amount"], 1000);
+        assert_eq!(change["amount"], 500);
+
+        // The announcement is a maker-side value that the reference
+        // implementation and chia-wallet-sdk derive; running the settlement
+        // puzzle reproduces it here only as a by-product, and the group test
+        // needs it so that the member can assert it.
+        let settlement = make_settlement_spend(
+            Bytes32::from([0xd1u8; 32]),
+            &[notarized_payment(&v)],
+            1000,
+        );
+        assert_eq!(settlement.coin.puzzle_hash.to_bytes(), hex32(&np["settlement_puzzle_hash"]));
+        let record = spend_record(&settlement);
+        assert!(record.eligible.is_none() && record.wrapper.is_none());
+        assert_eq!(record.puzzle_announcements, vec![assertion]);
+        assert_eq!(output_puzzle_hashes(&record.children), vec![hex32(&v["settlement_outputs"][0])]);
+        assert_eq!(record.children[0].puzzle_hash.to_bytes(), hex32(&settled["puzzle_hash"]));
+        assert_eq!(record.children[0].amount, 1000);
+
+        // The taker's CAT coin: its change (bare ed055dfd…, 500) and the
+        // assertion of the settlement coin's announcement.
+        let taker = make_cat_spend(
+            Bytes32::from([0xd2u8; 32]),
+            w.asset_id,
+            a,
+            500,
+            &[create_coin(&hex32(&change["puzzle_hash"]), 500), op63(&assertion)],
+        );
+        let id_settlement = settlement.coin.coin_id();
+        let block = group_spends(970, Bytes32::from([0x11u8; 32]), &[taker, settlement]);
+
+        assert_eq!(block.groups.len(), 1, "the settlement coin is in no group");
+        let group = &block.groups[0];
+        assert_eq!(group.spend_indices, vec![0]);
+        assert!(!group.coin_ids.contains(&id_settlement));
+        assert_eq!(
+            output_puzzle_hashes(&group.outputs),
+            vec![hex32(&change["wrapped_puzzle_hash"]), hex32(&v["settlement_outputs"][0])]
+        );
+        assert_eq!(group.outputs[0].puzzle_hash.to_bytes(), hex32(&v["group_outputs"][0]));
+        assert_eq!(group.outputs[1].parent_coin_id, id_settlement);
+        assert_eq!(group.outputs[1].amount, 1000);
+
+        let json_list: Vec<Wrapper> =
+            v["wrapper_list"].as_array().expect("wrapper_list").iter().map(wrapper_json).collect();
+        assert_eq!(block.wrappers, json_list);
+        assert_eq!(block.wrappers, vec![w]);
+    }
+
+    #[test]
+    fn test_cut_through_vector_12_maker_cat_settlement_child() {
+        // The maker offers XCH from two coins in a cycle and requests a CAT,
+        // paid through the CAT settlement coin whose puzzle announcement one
+        // of the maker's coins asserts.
+        let v = vector("vector_12_maker_silent_offer");
+        let a0 = pk_hex(&v["inputs"][0]["synthetic_pk"]);
+        let a1 = pk_hex(&v["inputs"][1]["synthetic_pk"]);
+        assert!(v["inputs"][0]["wrapper"].is_null() && v["inputs"][1]["wrapper"].is_null());
+        let np = &v["notarized_payments"][0];
+        let w = wrapper_json(&np["wrapper"]);
+        let assertion = hex32(&v["assertions"][0]);
+        assert_eq!(hex32(&np["announcement"]), assertion);
+        let (settled, change) = (&v["outputs"][0], &v["outputs"][1]);
+        assert_eq!(settled["amount"], 1000);
+        assert_eq!(change["amount"], 500);
+        assert!(change["wrapper"].is_null());
+
+        // The announcement is a maker-side value that the reference
+        // implementation and chia-wallet-sdk derive; running the settlement
+        // puzzle reproduces it here only as a by-product, and the group test
+        // needs it so that the member can assert it.
+        let cat_settlement = make_cat_settlement_spend(
+            Bytes32::from([0xd3u8; 32]),
+            w.asset_id,
+            &[notarized_payment(&v)],
+            1000,
+        );
+        let settlement_ph = hex32(&np["settlement_puzzle_hash"]);
+        assert_eq!(cat_settlement.coin.puzzle_hash.to_bytes(), settlement_ph);
+        assert_eq!(settlement_ph, w.wrap(&sp_common::SETTLEMENT_PAYMENTS_HASH));
+        let record = spend_record(&cat_settlement);
+        assert!(record.eligible.is_none());
+        assert_eq!(record.wrapper, Some(w));
+        assert_eq!(record.puzzle_announcements, vec![assertion]);
+        assert_eq!(output_puzzle_hashes(&record.children), vec![hex32(&v["settlement_outputs"][0])]);
+        assert_eq!(record.children[0].puzzle_hash.to_bytes(), hex32(&settled["wrapped_puzzle_hash"]));
+        assert_eq!(record.children[0].amount, 1000);
+
+        // The maker's two XCH coins in a two-way cycle; coin 0 creates the
+        // change and asserts the settlement coin's announcement.
+        let parent = Bytes32::from([0xd4u8; 32]);
+        let id0 = standard_coin_id(parent, a0, 800);
+        let id1 = standard_coin_id(parent, a1, 900);
+        let m0 = make_standard_spend(
+            parent,
+            a0,
+            800,
+            &[op64(&id1), create_coin(&hex32(&change["puzzle_hash"]), 500), op63(&assertion)],
+        );
+        let m1 = make_standard_spend(parent, a1, 900, &[op64(&id0)]);
+        let id_settlement = cat_settlement.coin.coin_id();
+        let block = group_spends(980, Bytes32::from([0x12u8; 32]), &[m0, m1, cat_settlement]);
+
+        let multi = multi_groups(&block);
+        assert_eq!(multi.len(), 1);
+        assert_eq!(multi[0].spend_indices, vec![0, 1]);
+        assert_eq!(multi[0].a_sum, pk_hex(&v["a_sum_pk"]));
+        assert_eq!(
+            output_puzzle_hashes(&multi[0].outputs),
+            vec![hex32(&v["group_outputs"][0]), hex32(&v["settlement_outputs"][0])]
+        );
+        assert_eq!(multi[0].outputs[1].parent_coin_id, id_settlement);
+        for group in &block.groups {
+            assert!(!group.coin_ids.contains(&id_settlement), "the settlement coin is in no group");
+            assert!(!group.spend_indices.contains(&2));
+        }
+        // Coin 1 alone asserts nothing: its single group has no outputs.
+        let single1 = block.groups.iter().find(|g| g.spend_indices == vec![1]).unwrap();
+        assert!(single1.outputs.is_empty());
+
+        let json_list: Vec<Wrapper> =
+            v["wrapper_list"].as_array().expect("wrapper_list").iter().map(wrapper_json).collect();
+        assert_eq!(block.wrappers, json_list);
+        assert_eq!(block.wrappers, vec![w]);
+    }
+
+    #[test]
+    fn test_cut_through_keeps_every_announcer() {
+        // Two settlement coins (different parents) running the same notarized
+        // payment make the same announcement; a member asserts it. Both
+        // children are the group's outputs: anyone can fund such a coin, so
+        // keeping only one would let a third party push the real payment out.
+        let v = vector("vector_13_taker_silent_offer");
+        let assertion = hex32(&v["assertions"][0]);
+        let s1 = make_settlement_spend(Bytes32::from([0xe1u8; 32]), &[notarized_payment(&v)], 1000);
+        let s2 = make_settlement_spend(Bytes32::from([0xe2u8; 32]), &[notarized_payment(&v)], 1000);
+        let (r1, r2) = (spend_record(&s1), spend_record(&s2));
+        assert_eq!(r1.puzzle_announcements, vec![assertion]);
+        assert_eq!(r2.puzzle_announcements, vec![assertion]);
+        assert_ne!(r1.children[0].coin_id, r2.children[0].coin_id);
+
+        let member = make_standard_spend(Bytes32::from([0xe3u8; 32]), synthetic_pk(131), 10, &[op63(&assertion)]);
+        let block = group_spends(990, Bytes32::from([0x13u8; 32]), &[s1, member, s2]);
+        assert_eq!(block.groups.len(), 1);
+        assert_eq!(block.groups[0].spend_indices, vec![1]);
+        assert_eq!(
+            output_coin_ids(&block.groups[0].outputs),
+            vec![r1.children[0].coin_id, r2.children[0].coin_id]
+        );
+    }
+
+    #[test]
+    fn test_cut_through_ignores_coin_announcements() {
+        // A coin announcement (60) asserted with 61 by a member does not
+        // associate the announcer's children with the group (CAT2 itself uses
+        // 60/61 for its ring). The same binding through a puzzle announcement
+        // (62/63) does, so the negative is not vacuous.
+        let message = b"bind";
+        let member_pk = synthetic_pk(141);
+
+        let n = make_non_eligible_spend(Bytes32::from([0xf1u8; 32]), 70, &[op60(message), create_coin(&[0xab; 32], 70)]);
+        let coin_ann = announcement_id(n.coin.coin_id().as_ref(), message);
+        let member = make_standard_spend(
+            Bytes32::from([0xf2u8; 32]),
+            member_pk,
+            10,
+            &[op61(&coin_ann), create_coin(&[0xac; 32], 10)],
+        );
+        let block = group_spends(1000, Bytes32::from([0x14u8; 32]), &[n, member]);
+        assert_eq!(block.groups.len(), 1);
+        assert_eq!(output_puzzle_hashes(&block.groups[0].outputs), vec![[0xac; 32]]);
+        assert!(block.outputs.iter().any(|o| o.puzzle_hash.to_bytes() == [0xab; 32]));
+
+        let n = make_non_eligible_spend(Bytes32::from([0xf1u8; 32]), 70, &[op62(message), create_coin(&[0xab; 32], 70)]);
+        let puzzle_ann = announcement_id(n.coin.puzzle_hash.as_ref(), message);
+        let member = make_standard_spend(
+            Bytes32::from([0xf2u8; 32]),
+            member_pk,
+            10,
+            &[op63(&puzzle_ann), create_coin(&[0xac; 32], 10)],
+        );
+        let block = group_spends(1001, Bytes32::from([0x14u8; 32]), &[n, member]);
+        assert_eq!(output_puzzle_hashes(&block.groups[0].outputs), vec![[0xac; 32], [0xab; 32]]);
+    }
+
+    #[test]
+    fn test_cut_through_member_announcement_not_duplicated() {
+        // Member 0 makes a puzzle announcement that member 1 asserts. In
+        // their multi-input group the announcer is a member: its children are
+        // counted once. In member 1's single-input group, member 0 is an
+        // outside announcer, so its children join member 1's outputs.
+        let parent = Bytes32::from([0xf3u8; 32]);
+        let (pk0, pk1) = (synthetic_pk(151), synthetic_pk(152));
+        let id0 = standard_coin_id(parent, pk0, 100);
+        let id1 = standard_coin_id(parent, pk1, 200);
+        let message = b"ours";
+        let m0 = make_standard_spend(parent, pk0, 100, &[op64(&id1), op62(message), create_coin(&[0xb0; 32], 100)]);
+        let ann = announcement_id(m0.coin.puzzle_hash.as_ref(), message);
+        let m1 = make_standard_spend(parent, pk1, 200, &[op64(&id0), op63(&ann), create_coin(&[0xb1; 32], 200)]);
+        let block = group_spends(1010, Bytes32::from([0x15u8; 32]), &[m0, m1]);
+
+        let multi = multi_groups(&block);
+        assert_eq!(multi.len(), 1);
+        let ids = output_coin_ids(&multi[0].outputs);
+        assert_eq!(ids, vec![block.outputs[0].coin_id, block.outputs[1].coin_id]);
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "no duplicate coin IDs");
+
+        let single0 = block.groups.iter().find(|g| g.spend_indices == vec![0]).unwrap();
+        let single1 = block.groups.iter().find(|g| g.spend_indices == vec![1]).unwrap();
+        assert_eq!(output_puzzle_hashes(&single0.outputs), vec![[0xb0; 32]]);
+        assert_eq!(output_puzzle_hashes(&single1.outputs), vec![[0xb1; 32], [0xb0; 32]]);
+    }
+
+    #[test]
+    fn test_cut_through_unasserted_announcer_not_included() {
+        // A settlement coin's announcement that no member asserts does not
+        // add its children to the group's outputs (they stay block outputs).
+        let v = vector("vector_13_taker_silent_offer");
+        let settlement = make_settlement_spend(Bytes32::from([0xf4u8; 32]), &[notarized_payment(&v)], 1000);
+        let member = make_standard_spend(
+            Bytes32::from([0xf5u8; 32]),
+            synthetic_pk(161),
+            10,
+            &[op63(&[0x99; 32]), create_coin(&[0xb2; 32], 10)],
+        );
+        let block = group_spends(1020, Bytes32::from([0x16u8; 32]), &[settlement, member]);
+        assert_eq!(block.groups.len(), 1);
+        assert_eq!(output_puzzle_hashes(&block.groups[0].outputs), vec![[0xb2; 32]]);
+        assert!(block
+            .outputs
+            .iter()
+            .any(|o| o.puzzle_hash.to_bytes() == hex32(&v["settlement_outputs"][0])));
     }
 }

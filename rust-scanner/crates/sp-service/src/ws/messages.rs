@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sp_common::Wrapper;
 
 /// Messages sent from the client to the server over WebSocket.
 #[derive(Debug, Serialize, Deserialize)]
@@ -46,16 +47,62 @@ pub struct OutputInfo {
     pub parent_coin_id: String,
 }
 
+/// One entry of a block's wrapper list (CHIP-0057 "Wrapper List of a Block"),
+/// hex-encoded. The field names are those of the wrapper objects in the
+/// CHIP-0057 test vectors JSON.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WrapperInfo {
+    pub asset_id: String,
+    pub hidden_puzzle_hash: Option<String>,
+}
+
+impl From<&Wrapper> for WrapperInfo {
+    fn from(wrapper: &Wrapper) -> Self {
+        WrapperInfo {
+            asset_id: hex::encode(wrapper.asset_id),
+            hidden_puzzle_hash: wrapper.hidden_puzzle_hash.map(hex::encode),
+        }
+    }
+}
+
+impl WrapperInfo {
+    /// The wrapper this entry names, or None unless `asset_id` is exactly 32
+    /// bytes of hex and `hidden_puzzle_hash` is null or exactly 32 bytes of hex.
+    pub fn to_wrapper(&self) -> Option<Wrapper> {
+        fn hex32(s: &str) -> Option<[u8; 32]> {
+            hex::decode(s).ok()?.try_into().ok()
+        }
+        let asset_id = hex32(&self.asset_id)?;
+        let hidden_puzzle_hash = match &self.hidden_puzzle_hash {
+            None => None,
+            Some(h) => Some(hex32(h)?),
+        };
+        Some(Wrapper {
+            asset_id,
+            hidden_puzzle_hash,
+        })
+    }
+}
+
 /// Messages sent from the server to the client over WebSocket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ServerMessage {
-    /// Tweak data and outputs for a single block.
+    /// Tweak data, outputs and wrapper list for a single block.
+    ///
+    /// `wrappers` is the block's wrapper list in the CHIP's order; a client
+    /// tests every candidate puzzle hash bare and under each of them. It is an
+    /// additive field: a client built before it ignores it, and this type
+    /// parses a message without it with an empty list. sp-client does not use
+    /// this type to read it: it tells a missing list (a server built before
+    /// wrapper lists) from an empty one and refuses the former.
     #[serde(rename = "block_data")]
     BlockData {
         height: u32,
         tweaks: Vec<String>,
         outputs: Vec<OutputInfo>,
+        #[serde(default)]
+        wrappers: Vec<WrapperInfo>,
     },
 
     /// Current chain state information.
@@ -94,11 +141,17 @@ pub struct CoinStatusEntry {
 }
 
 impl ServerMessage {
-    /// Create a BlockData message from raw tweak bytes and output coins.
+    /// Create a BlockData message from raw tweak bytes, output coins and the
+    /// block's wrapper list.
+    ///
+    /// Handlers do not call this directly: [`crate::ws::block_data_message`]
+    /// reads the wrapper list of the same height, so no route can send tweak
+    /// points without it.
     pub fn from_block_tweaks(
         height: u32,
         tweaks: &[Vec<u8>],
         outputs: &[crate::types::OutputCoin],
+        wrappers: &[Wrapper],
     ) -> Self {
         let tweaks_hex: Vec<String> = tweaks.iter().map(hex::encode).collect();
         let output_infos: Vec<OutputInfo> = outputs
@@ -114,6 +167,7 @@ impl ServerMessage {
             height,
             tweaks: tweaks_hex,
             outputs: output_infos,
+            wrappers: wrappers.iter().map(WrapperInfo::from).collect(),
         }
     }
 }
@@ -149,22 +203,117 @@ mod tests {
                 amount: 500,
                 parent_coin_id: "4455".to_string(),
             }],
+            wrappers: vec![],
         };
         let json = serde_json::to_string(&msg).unwrap();
+        // The key is always present, an empty list for a block with no CAT spend.
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["wrappers"], serde_json::json!([]));
         let roundtrip: ServerMessage = serde_json::from_str(&json).unwrap();
         match roundtrip {
             ServerMessage::BlockData {
                 height,
                 tweaks,
                 outputs,
+                wrappers,
             } => {
                 assert_eq!(height, 42);
                 assert_eq!(tweaks, vec!["aabb"]);
                 assert_eq!(outputs.len(), 1);
                 assert_eq!(outputs[0].amount, 500);
+                assert!(wrappers.is_empty());
             }
             _ => panic!("expected BlockData"),
         }
+    }
+
+    #[test]
+    fn test_block_data_without_wrappers_parses_with_empty_list() {
+        let msg: ServerMessage = serde_json::from_str(
+            r#"{"type":"block_data","height":5,"tweaks":[],"outputs":[]}"#,
+        )
+        .unwrap();
+        match msg {
+            ServerMessage::BlockData {
+                height, wrappers, ..
+            } => {
+                assert_eq!(height, 5);
+                assert!(wrappers.is_empty());
+            }
+            _ => panic!("expected BlockData"),
+        }
+    }
+
+    /// The shape of `BlockData` before the wrapper list: a client built
+    /// without the field must still parse a message that carries it.
+    #[derive(Deserialize)]
+    #[serde(tag = "type")]
+    enum OldServerMessage {
+        #[serde(rename = "block_data")]
+        BlockData {
+            height: u32,
+            tweaks: Vec<String>,
+            outputs: Vec<OutputInfo>,
+        },
+    }
+
+    #[test]
+    fn test_block_data_wrappers_round_trip() {
+        let plain = Wrapper::cat([0x5a; 32]);
+        let revocable = Wrapper::revocable([0x5a; 32], [0x6b; 32]);
+        let msg = ServerMessage::from_block_tweaks(7, &[], &[], &[plain, revocable]);
+        let json = serde_json::to_string(&msg).unwrap();
+
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value["wrappers"],
+            serde_json::json!([
+                {"asset_id": "5a".repeat(32), "hidden_puzzle_hash": null},
+                {"asset_id": "5a".repeat(32), "hidden_puzzle_hash": "6b".repeat(32)},
+            ])
+        );
+
+        match serde_json::from_str::<ServerMessage>(&json).unwrap() {
+            ServerMessage::BlockData { wrappers, .. } => {
+                let back: Vec<Wrapper> =
+                    wrappers.iter().map(|w| w.to_wrapper().unwrap()).collect();
+                assert_eq!(back, vec![plain, revocable]);
+            }
+            _ => panic!("expected BlockData"),
+        }
+
+        // A client without the field parses the new message.
+        match serde_json::from_str::<OldServerMessage>(&json).unwrap() {
+            OldServerMessage::BlockData { height, tweaks, outputs } => {
+                assert_eq!(height, 7);
+                assert!(tweaks.is_empty());
+                assert!(outputs.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn test_wrapper_info_rejects_wrong_lengths() {
+        let ok = |a: &str, h: Option<&str>| WrapperInfo {
+            asset_id: a.to_string(),
+            hidden_puzzle_hash: h.map(str::to_string),
+        };
+        let a32 = "5a".repeat(32);
+        let h32 = "6b".repeat(32);
+        assert_eq!(ok(&a32, None).to_wrapper(), Some(Wrapper::cat([0x5a; 32])));
+        assert_eq!(
+            ok(&a32, Some(&h32)).to_wrapper(),
+            Some(Wrapper::revocable([0x5a; 32], [0x6b; 32]))
+        );
+        // 31- and 33-byte asset IDs, odd-length and non-hex text.
+        assert_eq!(ok(&"5a".repeat(31), None).to_wrapper(), None);
+        assert_eq!(ok(&"5a".repeat(33), None).to_wrapper(), None);
+        assert_eq!(ok(&format!("{a32}5"), None).to_wrapper(), None);
+        assert_eq!(ok(&"zz".repeat(32), None).to_wrapper(), None);
+        // A hidden puzzle hash of the wrong length or not hex.
+        assert_eq!(ok(&a32, Some(&"6b".repeat(31))).to_wrapper(), None);
+        assert_eq!(ok(&a32, Some("")).to_wrapper(), None);
+        assert_eq!(ok(&a32, Some(&"xy".repeat(32))).to_wrapper(), None);
     }
 
     #[test]

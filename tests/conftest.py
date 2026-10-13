@@ -36,7 +36,7 @@ VENV = Path(sys.prefix).resolve()
 # SDK commit short-hash embedded in the wheel version's PEP 440 local segment.
 # MUST match the "SDK source pin" table in BUILD.md; update BOTH when the SDK is
 # re-pinned.
-PINNED_SDK_COMMIT = "gd4b8bebe"
+PINNED_SDK_COMMIT = "g1c362a25"
 
 
 def _wheel_commit() -> str:

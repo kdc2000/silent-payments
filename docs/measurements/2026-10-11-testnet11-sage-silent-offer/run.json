@@ -1,0 +1,265 @@
+{
+  "run": {
+    "script": "scripts/sage_silent_offer.py",
+    "sdk_wheel": "0.36.0+g9abcf704",
+    "network": "testnet11"
+  },
+  "offer": {
+    "built_at": "2026-10-11T18:21:47Z",
+    "maker_coin": {
+      "id": "32c2c6a2e32b83ffbd602cb32ad944d06ecee4e641f7cef1587c94a74da3375f",
+      "parent": "2134f441c08095d8ad8563a95d9605636050e1678e0e9d29aaa6c0695e92df75",
+      "puzzle_hash": "1f1b957ef5fccc24b64c81a29ece5cad6fc1bfef81880f7f7ee3a4962b25572b",
+      "amount": 1487139360
+    },
+    "offered": 1000000,
+    "requested": 10000,
+    "asset_id": "a553bf61b5013687b68bff1389da6a916d2586329277de1fbf560744d400a506",
+    "nonce": "75a6e47d2b1830c11ed5bd680c3da3e062e14e0ffad22f97229bb8cced7586d0",
+    "change": 1486139360,
+    "requested_address": "tspxch1q3smn8jm8sztdzpfdpv92t7x6ymg6luwm7uek32a0awuukuasmvkw4cvcwakvmrld3uez8ctxms699de887l46gss6wv6uvxmerdzxp235lprfcdv72m7y3t2uvmua3ntrfgekhgwv45nnlpsgdf3x5rdyqnjf45a",
+    "offer_sha256": "962c9f89d5725cdb8e722f3c07f848a2d0d83615bff0eae58c0c9d222279ce14",
+    "offer_text": "offer1qqr83wcuu2rykcmqvps9yd8eufu2qc023k66mjftvwnmzf38qs7yemlrnw4mj6kes8xtsj0hf0j6tf7k0h7hx3n9nd878gneua3ddeslmnlmavvrh7lwauvjd8d24cw6psxqcrq33vlcr26tkprc07cuxlvwqrvtxa2fe2ejnqj6mtxr66m79ywu5ytumkn999erleeekxtggmh6hnk78au9mmq6c8jmwkn25j9lj06msesv6c9rdu9l78lstelhmaa3hcanaz0zma6hskw600dhjavfnn4773kxr3798887ll63hn70clenh7f5xq6cd87a866d32rsux65f0wmnw0mc2wjjlmc0kpc49kvhvj4qcanw2zkleuyluk3z57k8a503l7llmlc9v4jes9mxfms4d0mn8aqyrkvy728unk2u9t3x7f8lh06hpkk040f7sr7pqrzyqqqaevyuakf4nas2tyh9hw46exscet2k5jlltkdau45m0hvljh6s7x8x6vr49qgrak7arfk7arfk7arek7arek7dpek7sy600s957vplxlv7z00tgdcmd7d3kxf4yrmyjt8zlvql8wttqt38vpmkakhep4grwmlluv3wtqdm60m39w34374hamlu889kkgnwd2ahrpxjh0e8hclcmh89ptp9xupmq9gmdrfhy9u0zdy8rqsnyz6tju7634ykxqujjam5durcam0rqaysal0e0ewa9840x4au0xdh54kp0ll7tcs2tm837jramzk24t7279n8pfhld8tewguy0xlwm37v08m82terna3tsxr02zftqfvts66km9938hpdtva27dl2tqjqg6vf0ngnk246wlmukym0knucmdj2hxldjgtlwrj3469ank0llhtw3twe3jmmu4c2n7ud3qlmud6uzt7u0hm22f7zr60js7d9u8amjheealnetl0892jfurqntx64t9layezlamw8w4q6qzey3muywtxaq8",
+    "offer_chars": 1009
+  },
+  "preflight": {
+    "checked_at": "2026-10-12T17:56:18Z",
+    "offer_sha256": "962c9f89d5725cdb8e722f3c07f848a2d0d83615bff0eae58c0c9d222279ce14",
+    "checks": [
+      {
+        "name": "offer text decodes as an SDK offer",
+        "ok": true
+      },
+      {
+        "name": "no XCH is requested",
+        "ok": true
+      },
+      {
+        "name": "exactly one CAT notarized payment, in the asset",
+        "ok": true
+      },
+      {
+        "name": "its nonce is Offer.nonce of the maker coin",
+        "ok": true
+      },
+      {
+        "name": "the payment is (p0, requested, (p0)) and wrapping p0 gives the derived settlement output",
+        "ok": true
+      },
+      {
+        "name": "the asset has no hidden puzzle hash",
+        "ok": true
+      },
+      {
+        "name": "exactly one offered XCH coin, at the settlement payment hash, for the offered amount, child of the maker coin",
+        "ok": true
+      },
+      {
+        "name": "the maker coin spend asserts exactly one puzzle announcement, equal to the derived one",
+        "ok": true
+      },
+      {
+        "name": "the maker coin spend creates the change at the derived k = 1 puzzle hash, for the coin amount less the offered amount",
+        "ok": true
+      },
+      {
+        "name": "the maker coin spend creates no other coin",
+        "ok": true
+      },
+      {
+        "name": "the bundle holds the maker coin spend and only zero-amount settlement listing spends besides",
+        "ok": true
+      },
+      {
+        "name": "the aggregated signature verifies over message || coin_id || testnet11 genesis",
+        "ok": true
+      },
+      {
+        "name": "the same signature does not verify over the bare messages",
+        "ok": true
+      }
+    ],
+    "maker_coin_unspent": true,
+    "mempool": {
+      "mempool_cost": 85845318879,
+      "mempool_max_total_cost": 110000000000,
+      "mempool_size": 2947,
+      "fill_percent": 78.0
+    },
+    "sage_made": false,
+    "note": "a plain SDK offer, not one Sage made: its XCH side is the maker's own coin, it carries no expiry, the maker's change goes to an unhinted one-time puzzle hash; its CAT request is encoded as Sage encodes one (p amount (p))"
+  },
+  "trade": {
+    "height": 4814854,
+    "maker_coin_spent_height": 4814854,
+    "coins": [
+      {
+        "id": "b633b2e4a1ff432a26ba1c2f21ce860f6b12c5834b7274d78b37e6408df02f63",
+        "parent": "32c2c6a2e32b83ffbd602cb32ad944d06ecee4e641f7cef1587c94a74da3375f",
+        "puzzle_hash": "cfbfdeed5c4ca2de3d0bf520b9cb4bb7743a359bd2e6a188d19ce7dffc21d3e7",
+        "amount": 1000000
+      },
+      {
+        "id": "50792513384ade80b299c0be8ed31c26e34fa94fb63cb559de308fb9f82f7ca7",
+        "parent": "32c2c6a2e32b83ffbd602cb32ad944d06ecee4e641f7cef1587c94a74da3375f",
+        "puzzle_hash": "7fe5d78221c2c3307b1adcd9bbd0dc94fc0d4d5272a49eda107c3ca9a84d8990",
+        "amount": 1486139360
+      },
+      {
+        "id": "305106930d0cb50651d0b3b7d652817e7665b5fdd732c848f4c4d9ebed577a9c",
+        "parent": "bbcc4368dff09a8ffd4f5ceaa4899a1c4853b144d8881c2c6bbc0b12322e9f9c",
+        "puzzle_hash": "4d1b820e9879ca969f58359fa7f78fec68aa980bb519583cb7710cf8c8f310eb",
+        "amount": 10000
+      }
+    ],
+    "confirmed": {
+      "b633b2e4a1ff432a26ba1c2f21ce860f6b12c5834b7274d78b37e6408df02f63": 4814854,
+      "50792513384ade80b299c0be8ed31c26e34fa94fb63cb559de308fb9f82f7ca7": 4814854,
+      "305106930d0cb50651d0b3b7d652817e7665b5fdd732c848f4c4d9ebed577a9c": 4814854
+    },
+    "cat_payment_coin_id": "305106930d0cb50651d0b3b7d652817e7665b5fdd732c848f4c4d9ebed577a9c",
+    "change_coin_id": "50792513384ade80b299c0be8ed31c26e34fa94fb63cb559de308fb9f82f7ca7",
+    "cat_parent_coin_id": "bbcc4368dff09a8ffd4f5ceaa4899a1c4853b144d8881c2c6bbc0b12322e9f9c",
+    "agree": true,
+    "tweaks_agree": true,
+    "detections": {
+      "reference": [
+        {
+          "coin_id": "305106930d0cb50651d0b3b7d652817e7665b5fdd732c848f4c4d9ebed577a9c",
+          "parent_coin_id": "bbcc4368dff09a8ffd4f5ceaa4899a1c4853b144d8881c2c6bbc0b12322e9f9c",
+          "k": 0,
+          "label": null,
+          "amount": 10000,
+          "asset_id": "a553bf61b5013687b68bff1389da6a916d2586329277de1fbf560744d400a506"
+        },
+        {
+          "coin_id": "50792513384ade80b299c0be8ed31c26e34fa94fb63cb559de308fb9f82f7ca7",
+          "parent_coin_id": "32c2c6a2e32b83ffbd602cb32ad944d06ecee4e641f7cef1587c94a74da3375f",
+          "k": 1,
+          "label": 0,
+          "amount": 1486139360,
+          "asset_id": null
+        }
+      ],
+      "sdk": [
+        {
+          "coin_id": "305106930d0cb50651d0b3b7d652817e7665b5fdd732c848f4c4d9ebed577a9c",
+          "parent_coin_id": "bbcc4368dff09a8ffd4f5ceaa4899a1c4853b144d8881c2c6bbc0b12322e9f9c",
+          "k": 0,
+          "label": null,
+          "amount": 10000,
+          "asset_id": "a553bf61b5013687b68bff1389da6a916d2586329277de1fbf560744d400a506"
+        },
+        {
+          "coin_id": "50792513384ade80b299c0be8ed31c26e34fa94fb63cb559de308fb9f82f7ca7",
+          "parent_coin_id": "32c2c6a2e32b83ffbd602cb32ad944d06ecee4e641f7cef1587c94a74da3375f",
+          "k": 1,
+          "label": 0,
+          "amount": 1486139360,
+          "asset_id": null
+        }
+      ],
+      "scanner_py": {
+        "detections": [
+          {
+            "coin_id": "305106930d0cb50651d0b3b7d652817e7665b5fdd732c848f4c4d9ebed577a9c",
+            "parent_coin_id": "bbcc4368dff09a8ffd4f5ceaa4899a1c4853b144d8881c2c6bbc0b12322e9f9c",
+            "k": 0,
+            "label": null,
+            "amount": 10000,
+            "asset_id": "a553bf61b5013687b68bff1389da6a916d2586329277de1fbf560744d400a506"
+          },
+          {
+            "coin_id": "50792513384ade80b299c0be8ed31c26e34fa94fb63cb559de308fb9f82f7ca7",
+            "parent_coin_id": "32c2c6a2e32b83ffbd602cb32ad944d06ecee4e641f7cef1587c94a74da3375f",
+            "k": 1,
+            "label": 0,
+            "amount": 1486139360,
+            "asset_id": null
+          }
+        ],
+        "inconclusive": false,
+        "note": "scanner.py fetches each removal on its own and skips a spend it cannot fetch, so zero is inconclusive"
+      }
+    },
+    "reference_summary": {
+      "points": 1923,
+      "wrappers": [
+        {
+          "asset_id": "a553bf61b5013687b68bff1389da6a916d2586329277de1fbf560744d400a506",
+          "hidden_puzzle_hash": null
+        }
+      ]
+    },
+    "block": {
+      "spends": 1905,
+      "additions": 25
+    }
+  },
+  "sweep_plan": {
+    "fee": 249961440,
+    "cost": 41660240,
+    "final_cost": 41708246,
+    "fee_per_cost": 5.993,
+    "wheel_cost": 41684226,
+    "bundle_id": "59c3778295e9725931ff9d11a83c6eb84146c5b1fd27b271469e950a75e5b545",
+    "spent": [
+      "305106930d0cb50651d0b3b7d652817e7665b5fdd732c848f4c4d9ebed577a9c",
+      "50792513384ade80b299c0be8ed31c26e34fa94fb63cb559de308fb9f82f7ca7"
+    ],
+    "expected": [
+      {
+        "id": "9b6ccf48ccf799a634166b58c3f2683e408a6869342143bb9aabe71f921649e4",
+        "parent": "50792513384ade80b299c0be8ed31c26e34fa94fb63cb559de308fb9f82f7ca7",
+        "puzzle_hash": "1f1b957ef5fccc24b64c81a29ece5cad6fc1bfef81880f7f7ee3a4962b25572b",
+        "amount": 1236177920,
+        "asset_id": null
+      },
+      {
+        "id": "17e99a1ffb0d13142c632b7876a9ba95c8c0505f752c4b9e172b26b8e8689b64",
+        "parent": "305106930d0cb50651d0b3b7d652817e7665b5fdd732c848f4c4d9ebed577a9c",
+        "puzzle_hash": "e0c317b9a292cc8728624e0d3e57cb7a0ac64fec9023284c5cab87a7186c73bf",
+        "amount": 10000,
+        "asset_id": "a553bf61b5013687b68bff1389da6a916d2586329277de1fbf560744d400a506"
+      }
+    ],
+    "local_check": "accepted"
+  },
+  "sweep": {
+    "height": 4815035,
+    "coins": [
+      {
+        "id": "9b6ccf48ccf799a634166b58c3f2683e408a6869342143bb9aabe71f921649e4",
+        "parent": "50792513384ade80b299c0be8ed31c26e34fa94fb63cb559de308fb9f82f7ca7",
+        "puzzle_hash": "1f1b957ef5fccc24b64c81a29ece5cad6fc1bfef81880f7f7ee3a4962b25572b",
+        "amount": 1236177920,
+        "asset_id": null
+      },
+      {
+        "id": "17e99a1ffb0d13142c632b7876a9ba95c8c0505f752c4b9e172b26b8e8689b64",
+        "parent": "305106930d0cb50651d0b3b7d652817e7665b5fdd732c848f4c4d9ebed577a9c",
+        "puzzle_hash": "e0c317b9a292cc8728624e0d3e57cb7a0ac64fec9023284c5cab87a7186c73bf",
+        "amount": 10000,
+        "asset_id": "a553bf61b5013687b68bff1389da6a916d2586329277de1fbf560744d400a506"
+      }
+    ],
+    "confirmed": {
+      "9b6ccf48ccf799a634166b58c3f2683e408a6869342143bb9aabe71f921649e4": 4815035,
+      "17e99a1ffb0d13142c632b7876a9ba95c8c0505f752c4b9e172b26b8e8689b64": 4815035
+    },
+    "spent": [
+      "305106930d0cb50651d0b3b7d652817e7665b5fdd732c848f4c4d9ebed577a9c",
+      "50792513384ade80b299c0be8ed31c26e34fa94fb63cb559de308fb9f82f7ca7"
+    ],
+    "fee": 249961440,
+    "cost": 41660240,
+    "final_cost": 41708246,
+    "bundle_id": "59c3778295e9725931ff9d11a83c6eb84146c5b1fd27b271469e950a75e5b545",
+    "push_attempted_at": "2026-10-12T20:51:32Z"
+  },
+  "report": {
+    "written_at": "2026-10-12T20:56:56Z",
+    "secrets_check": "passed",
+    "files_checked": 4
+  }
+}

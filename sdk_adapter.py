@@ -30,12 +30,19 @@ Design rules:
   only; a detection carries a tweak, and the one-time secret key is derived from
   it with the spend secret key (``derive_onetime_sk``) only when a coin is spent.
   The SDK owns the versioned address codec, including point validation.
+* CHIP-0057 "Extension to CATs": detection records carry the asset of an output
+  (``wrapper``, and ``coin_puzzle_hash`` beside the bare one-time
+  ``puzzle_hash``); ``build_silent_payment_send`` takes CAT coins as inputs
+  (``cat_from_parent_spend``) and pays XCH or a CAT (``asset_id``), the SDK
+  forming one spend group across assets and doing all wrapping;
+  ``build_spend_to_address`` refuses an output in a CAT.
 * Send side: the send-build pipeline (``build_silent_payment_send`` — single +
   multi-input) and the manual-signing seam (``sign_coin_spends`` /
   ``build_signed_spend_bundle``). The test suite covers everything up to
   broadcast; nothing in it touches the chain.
 """
 
+import importlib.metadata
 from typing import NoReturn
 
 import chia_rs
@@ -44,8 +51,11 @@ from chia_wallet_sdk import (
     Clvm,
     Coin,
     CoinSpend,                # re-exported for callers/typing
+    Constants,                # the settlement payment puzzle hash (offers)
+    Id,                       # the asset of a CAT payment (Id.existing)
     LabelRegistry,            # labeled/change detection registry
     Mnemonic,                 # phrase -> Mnemonic happens inside the adapter
+    Offer,                    # maker-silent offer build / parse
     Program,                  # parse SDK-emitted AGG_SIG_ME (manual sign)
     PublicKey,
     Relation,                 # cyclic opcode-64 binding (N>=2)
@@ -53,13 +63,21 @@ from chia_wallet_sdk import (
     SecretKey,                # re-exported for callers/typing
     Signature,                # aggregate the per-coin signatures
     SilentPaymentAddress,
+    SilentPaymentGroupCoin,            # a group coin for DeriveSettlementOutputs
     SilentPaymentKeys,
     SilentPaymentNetwork,
     SilentPaymentRegisteredKey,        # per-input RAW pk registration
     SilentPaymentRegisteredSecretKey,  # per-input RAW sk registration
+    SilentPaymentSettlementRecipient,  # a recipient for DeriveSettlementOutputs
+    SilentPaymentWrapper,              # the CAT a settled payment is requested in
     SilentPayments,
+    Simulator,                # local acceptance check of a built sweep
     SpendBundle,              # signed-bundle assembly
     Spends,
+    cat_puzzle_hash as _wheel_cat_puzzle_hash,  # a CAT coin's puzzle hash (report, trade set)
+    decode_offer,             # offer1... text -> SpendBundle
+    encode_offer,             # SpendBundle -> offer1... text
+    spend_bundle_cost,        # the wheel's cost of a bundle (sanity check)
 )
 
 import shared  # retained glue: K_MAX (the value scan_from_tweaks must use)
@@ -497,6 +515,39 @@ def coin_from_addition(addition):
     )
 
 
+def cat_from_parent_spend(parent_coin_spend, coin):
+    """The SDK ``Cat`` of a CAT coin, rebuilt from its parent's spend.
+
+    ``parent_coin_spend`` is the SDK ``CoinSpend`` of the coin's parent (for
+    example ``coin_spend_from_record`` over the parent's coinset record, puzzle
+    reveal and solution); ``coin`` is the CAT coin, an SDK ``Coin`` or a coinset
+    record (bare or ``{"coin": ...}``). The SDK parses the parent's puzzle and
+    solution (``Puzzle.parse_child_cats``) and gives every CAT child with its
+    asset id, inner puzzle hash, hidden puzzle hash and lineage proof; the child
+    whose coin id is ``coin``'s is returned — the value ``build_silent_payment_send``
+    takes as an input's ``"cat"``.
+
+    Raises ``ValueError`` if ``coin`` is not a CAT child of that spend (the parent
+    is not a CAT spend, or none of its children is ``coin``).
+    """
+    if isinstance(coin, dict):
+        coin = coin_from_addition(coin)
+    want = bytes(coin.coin_id())
+    clvm = Clvm()
+    try:
+        puzzle = clvm.deserialize(bytes(parent_coin_spend.puzzle_reveal))
+        solution = clvm.deserialize(bytes(parent_coin_spend.solution))
+        children = puzzle.puzzle().parse_child_cats(parent_coin_spend.coin, solution)
+    except Exception as exc:  # a malformed parent: not a CAT parent of this coin
+        raise ValueError(
+            f"coin {want.hex()} is not a CAT child of the given parent spend: {exc}"
+        ) from exc
+    for child in children or []:
+        if bytes(child.coin.coin_id()) == want:
+            return child
+    raise ValueError(f"coin {want.hex()} is not a CAT child of the given parent spend")
+
+
 def label_registry(scan_sk, label_indices):
     """Build an SDK ``LabelRegistry`` registering each label index m >= 1.
 
@@ -517,30 +568,57 @@ def label_registry(scan_sk, label_indices):
     return reg
 
 
+def wrapper_to_record(wrapper):
+    """Plain-dict form of an SDK ``SilentPaymentWrapper`` (``None`` for XCH).
+
+    ``{"asset_id": hex, "hidden_puzzle_hash": hex or None}``: the asset of a CAT
+    output (CHIP-0057 "Extension to CATs"), with the hidden puzzle hash of a
+    revocable CAT (CHIP-0038). Pure data shuffling; the wrap itself is the SDK's.
+    """
+    if wrapper is None:
+        return None
+    hidden = wrapper.hidden_puzzle_hash
+    return {
+        "asset_id": bytes(wrapper.asset_id).hex(),
+        "hidden_puzzle_hash": None if hidden is None else bytes(hidden).hex(),
+    }
+
+
 def detections_to_records(detections, block_height=None):
     """Normalize SDK ``DetectedSpCoin`` results into plain dicts (no SDK types out).
 
     Maps each ``DetectedSpCoin`` to
-    ``{"coin_id", "parent_coin_id", "puzzle_hash", "amount", "block_height", "k",
-    "label", "tweak"}`` with all bytes fields hex-encoded — so scan_coin.py /
-    scanner.py report detections without ever touching a chia_wallet_sdk type.
-    ``k`` is the output index; ``label`` is ``None`` for an unlabeled
-    output, 0 for change, or the int m for a labeled hit. ``tweak`` (hex) is the
-    combined ``(t_k + label_scalar) mod r`` — the spend handoff. A record holds NO
-    secret key: ``derive_onetime_sk(spend_sk, record["tweak"])`` yields the
-    one-time key when the coin is spent. (The tweak is still private data: together
-    with the address it links the coin to its recipient.)
+    ``{"coin_id", "parent_coin_id", "puzzle_hash", "coin_puzzle_hash", "amount",
+    "block_height", "k", "label", "tweak", "wrapper"}`` with all bytes fields
+    hex-encoded — so scan_coin.py / scanner.py report detections without ever
+    touching a chia_wallet_sdk type. ``k`` is the output index; ``label`` is
+    ``None`` for an unlabeled output, 0 for change, or the int m for a labeled
+    hit. ``tweak`` (hex) is the combined ``(t_k + label_scalar) mod r`` — the
+    spend handoff. A record holds NO secret key:
+    ``derive_onetime_sk(spend_sk, record["tweak"])`` yields the one-time key when
+    the coin is spent. (The tweak is still private data: together with the address
+    it links the coin to its recipient.)
+
+    ``wrapper`` is ``None`` for an XCH output and
+    ``{"asset_id": hex, "hidden_puzzle_hash": hex or None}`` for an output in a
+    CAT (``wrapper_to_record``). ``puzzle_hash`` is always the BARE one-time
+    puzzle hash (the CAT's inner puzzle hash, which a wallet shows as the
+    address); ``coin_puzzle_hash`` is the puzzle hash of the coin on chain, read
+    from the SDK's ``DetectedSpCoin.coin()`` (the wrapped one for a CAT, equal to
+    ``puzzle_hash`` for XCH). No wrapping is computed here.
     """
     return [
         {
             "coin_id": bytes(d.coin_id).hex(),
             "parent_coin_id": bytes(d.parent_coin_id).hex(),
             "puzzle_hash": bytes(d.puzzle_hash).hex(),
+            "coin_puzzle_hash": bytes(d.coin().puzzle_hash).hex(),
             "amount": d.amount,
             "block_height": block_height,
             "k": d.k,
             "label": d.label,
             "tweak": bytes(d.tweak.to_bytes()).hex(),
+            "wrapper": wrapper_to_record(d.wrapper),
         }
         for d in detections
     ]
@@ -561,9 +639,19 @@ def detections_to_records(detections, block_height=None):
 # (test_unlabeled_e2e single, test_multi_input_e2e multi).
 # ---------------------------------------------------------------------------
 def build_silent_payment_send(
-    sp_address, inputs, change_puzzle_hash, amount, fee=0, testnet=True
+    sp_address, inputs, change_puzzle_hash, amount, fee=0, testnet=True, *, asset_id=None
 ):
     """Run the SDK ``Spends``/``Action.silent_payment_send`` pipeline -> UNSIGNED ``CoinSpend``s.
+
+    Inputs may be XCH coins and CAT coins (CHIP-0057 "Extension to CATs"); they
+    form ONE spend group across assets (one key sum, one tweak point, one ``k``
+    counter), which the SDK binds and derives. ``asset_id`` selects what the
+    recipient is paid in: ``None`` pays XCH (``Action.silent_payment_send``), the
+    32-byte asset id of a CAT pays that CAT
+    (``Action.silent_payment_send_asset``), whose output the SDK layers under
+    the CAT puzzle and hints with the one-time puzzle hash. The CAT must be held
+    by an input. CAT change goes to the sender's standard CAT at
+    ``change_puzzle_hash``.
 
     Handles a single input (no binding condition is emitted) and multiple inputs
     (two or more coins: ALL input keys registered + the cyclic opcode-64
@@ -575,8 +663,10 @@ def build_silent_payment_send(
 
     Raises ``ValueError`` if the address is invalid, if it is for the other
     network (CHIP-0057: a sender SHOULD reject an address whose human-readable
-    part does not match the network it transacts on), or if the SDK rejects the
-    send (zero key sum, missing or non-synthetic key, ...).
+    part does not match the network it transacts on), if a CAT input's
+    ``puzzle_hash`` is not its inner puzzle hash, or if the SDK rejects the send
+    (zero key sum, missing or non-synthetic key, an asset no input holds, ...),
+    with the SDK's message.
 
     Args:
         sp_address: the recipient's silent-payment address (``tspxch1…`` on
@@ -584,12 +674,17 @@ def build_silent_payment_send(
         inputs: list of per-input dicts, each carrying ``parent_coin_info``
             (bytes), ``puzzle_hash`` (bytes, the input coin's p2 puzzle hash),
             ``amount`` (int), and the RAW (un-synthesized) SDK keys ``wallet_pk``
-            (``PublicKey``) and ``wallet_sk`` (``SecretKey``).
+            (``PublicKey``) and ``wallet_sk`` (``SecretKey``). A CAT input also
+            carries ``"cat"``: the SDK ``Cat`` (``cat_from_parent_spend``); its
+            coin is the one spent, and its ``puzzle_hash`` is the INNER standard
+            puzzle hash, under which the keys are registered as for XCH.
         change_puzzle_hash: the sender's change p2 puzzle hash (bytes).
-        amount: the send amount (int).
+        amount: the send amount (int), in mojos of the paid asset.
         fee: optional network fee (int); ``Action.fee`` is appended only when > 0.
         testnet: the network being transacted on (default True — the scripts are
             testnet11-only); the address must be for that network.
+        asset_id: keyword-only; ``None`` (default) pays XCH, a 32-byte CAT asset
+            id pays that CAT.
 
     Returns:
         list of UNSIGNED SDK ``CoinSpend`` objects (sign via ``sign_coin_spends``
@@ -620,9 +715,26 @@ def build_silent_payment_send(
     clvm = Clvm()
     spends = Spends(clvm, change_puzzle_hash)
     for inp in inputs:
-        spends.add_xch(Coin(inp["parent_coin_info"], inp["puzzle_hash"], inp["amount"]))
+        cat = inp.get("cat")
+        if cat is None:
+            spends.add_xch(Coin(inp["parent_coin_info"], inp["puzzle_hash"], inp["amount"]))
+            continue
+        # A CAT coin: the SDK spends it under its CAT layer (finished.spend());
+        # the keys are registered under, and the pending spend found by, its
+        # inner standard puzzle hash.
+        if bytes(cat.info.p2_puzzle_hash) != bytes(inp["puzzle_hash"]):
+            raise ValueError(
+                "a CAT input's puzzle_hash must be its inner puzzle hash "
+                f"{bytes(cat.info.p2_puzzle_hash).hex()}"
+            )
+        spends.add_cat(cat)
 
-    actions = [Action.silent_payment_send(recipient, amount, None)]
+    if asset_id is None:
+        actions = [Action.silent_payment_send(recipient, amount, None)]
+    else:
+        actions = [
+            Action.silent_payment_send_asset(Id.existing(bytes(asset_id)), recipient, amount)
+        ]
     if fee > 0:
         actions.append(Action.fee(fee))
 
@@ -651,13 +763,17 @@ def build_silent_payment_send(
     # The SDK aggregates the group's SYNTHETIC secret keys itself (intermediate
     # coins included) and fails on a zero sum, so no separate guard runs here; its
     # zero-sum error is re-raised with the CHIP-0057 message.
-    deltas = spends.apply(actions)
     try:
+        deltas = spends.apply(actions)
         finished = spends.prepare(deltas, Relation.AssertConcurrent)
     except ValueError as exc:
         _raise_zero_key_sum(exc)
+    except Exception as exc:  # any other SDK error: surface its message as ValueError
+        raise ValueError(str(exc)) from exc
 
     # Standard-spend each pending coin with the SYNTHETIC pk.
+    # A CAT coin's pending spend is its inner standard spend, found by its inner
+    # puzzle hash; the SDK wraps it in the CAT layer at finished.spend().
     pk_by_ph = {inp["puzzle_hash"]: inp["wallet_pk"] for inp in inputs}
     for pending in finished.pending_spends():
         wallet_pk = pk_by_ph[pending.p2_puzzle_hash()]
@@ -676,12 +792,20 @@ def build_silent_payment_send(
 def recipient_one_time_puzzle_hash(coin_spends, change_puzzle_hash):
     """Parse the recipient one-time CREATE_COIN puzzle hash from built CoinSpends.
 
-    Runs each CoinSpend's puzzle against its solution (one shared ``Clvm``
-    allocator — see ``sign_coin_spends`` for why), walks the emitted conditions,
-    and returns the single CREATE_COIN puzzle hash that is NOT the sender's
-    change puzzle hash. This is the one-time puzzle hash the SDK derived via ECDH
-    — exactly what lands on-chain — so send_payment.py can display the matching
-    ``tspxch``/``txch`` address without re-deriving any crypto.
+    Runs each CoinSpend's STANDARD (p2) spend (one shared ``Clvm`` allocator —
+    see ``sign_coin_spends`` for why), walks the emitted conditions, and returns
+    the first CREATE_COIN puzzle hash that is NOT the sender's change puzzle
+    hash. This is the bare one-time puzzle hash the SDK derived via ECDH — so
+    send_payment.py can display the matching ``tspxch``/``txch`` address without
+    re-deriving any crypto.
+
+    A CAT coin spend is not run as a whole: its full puzzle creates every coin
+    at ``wrap(W, inner_puzzle_hash)``, so the payment would come out wrapped and
+    the sender's CAT change (at ``wrap(W, change_puzzle_hash)``) would not match
+    ``change_puzzle_hash``. The SDK parses the CAT layer
+    (``Puzzle.parse_cat``) and only its inner standard spend is run, whose
+    CREATE_COINs name the bare one-time puzzle hash and the bare change puzzle
+    hash, as for an XCH coin.
 
     Returns ``bytes`` (the one-time puzzle hash) or ``None`` if no recipient
     CREATE_COIN is found (the caller falls back gracefully).
@@ -690,6 +814,9 @@ def recipient_one_time_puzzle_hash(coin_spends, change_puzzle_hash):
     for cs in coin_spends:
         puzzle = clvm.deserialize(bytes(cs.puzzle_reveal))
         solution = clvm.deserialize(bytes(cs.solution))
+        cat = puzzle.puzzle().parse_cat(cs.coin, solution)
+        if cat is not None:
+            puzzle, solution = cat.p2_puzzle.program, cat.p2_solution
         output = puzzle.run(solution, _MAX_COST, False)
         for condition in output.value.to_list():
             create_coin = condition.parse_create_coin()
@@ -741,6 +868,9 @@ def build_spend_to_address(onetime_sk, coin, dest_puzzle_hash, amount, fee=0):
             plain ``(parent_id, puzzle_hash, amount)`` tuple. The SDK ``Coin`` is
             built INSIDE this helper (kept behind the chokepoint); its coin id is
             delegated to the SDK, never pre-computed.
+            A detection that carries a ``wrapper`` (an output in a CAT) is
+            refused with ``ValueError``: this builder makes a bare standard spend,
+            which is not how a CAT coin is spent.
         dest_puzzle_hash: the destination p2 puzzle hash (bytes) — typically the
             recipient's STANDARD wallet ``m/.../2/0`` (``wallet_puzzle_hash``); the
             single CREATE_COIN pays it.
@@ -755,7 +885,20 @@ def build_spend_to_address(onetime_sk, coin, dest_puzzle_hash, amount, fee=0):
         list of UNSIGNED SDK ``CoinSpend`` objects. Signing is done SEPARATELY by
         ``build_signed_spend_bundle([onetime_sk.derive_synthetic()])`` /
         ``sign_coin_spends`` (the signer re-deserializes into its OWN ``Clvm``).
+
+    Raises:
+        ValueError: ``coin`` is a detection of an output in a CAT (its
+            ``wrapper`` is set). Nothing is built.
     """
+    # A CAT output is a coin under the CAT layer: a bare standard spend of the
+    # one-time puzzle would not match the coin on chain. Refuse it before building.
+    wrapper = getattr(coin, "wrapper", None)
+    if wrapper is not None:
+        raise ValueError(
+            "spending a silent payment output in a CAT is not supported by this "
+            f"builder: {shared.asset_description(wrapper_to_record(wrapper))}"
+        )
+
     # Normalize the coin to (parent_id, puzzle_hash, amount) without leaking the
     # SDK Coin type to the caller — accept a DetectedSpCoin-like object or a tuple.
     if hasattr(coin, "parent_coin_id"):
@@ -878,3 +1021,708 @@ def build_signed_spend_bundle(coin_spends, synthetic_secret_keys):
     return SpendBundle(
         coin_spends, sign_coin_spends(coin_spends, synthetic_secret_keys)
     )
+
+
+# ---------------------------------------------------------------------------
+# Maker-silent offers and settled-payment sweeps
+#
+# A maker-silent offer (CHIP-0057 "Payments through Settlement Coins"): the maker
+# spends its own coin, offers XCH at the settlement payment puzzle hash, REQUESTS
+# a CAT payment to its own silent payment address (``Action.silent_payment_requested``:
+# the maker derives the one-time puzzle hash p0 from its own spend group, k = 0,
+# lists the notarized payment ``(p0 amount (p0))`` for the taker to settle, and
+# asserts the settlement coin's announcement), and sends its change silently to
+# its change address (k = 1, label 0). ``Offer.from_input_spend_bundle`` adds the
+# listing of the requested payment; ``encode_offer`` gives the ``offer1...`` text.
+#
+# Allocator rule: every SDK object that holds CLVM
+# (``Offer``, ``RequestedPayments``, ``AssetInfo``, the actions of
+# ``requested_payments()``) belongs to the ``Clvm`` it was made in; using it with
+# another ``Clvm`` panics in Rust (``PanicException``, a ``BaseException`` that
+# ``except Exception`` does not catch). So each helper below makes ONE ``Clvm``
+# for its offer/spend object graph, and no SDK offer object leaves a helper: the
+# helpers take and return text, bytes, plain dicts and SDK ``SpendBundle`` values
+# (bytes-backed, safe to pass on). Helpers that sign or rebuild a ``Cat`` call
+# ``sign_coin_spends`` / ``cat_from_parent_spend``, which work on serialized
+# bytes in their own allocator.
+# ---------------------------------------------------------------------------
+def _bytes32(value, what: str) -> bytes:
+    """A 32-byte value from hex (``0x`` optional) or bytes; ``ValueError`` otherwise."""
+    if isinstance(value, str):
+        try:
+            value = bytes.fromhex(_strip(value))
+        except ValueError as exc:
+            raise ValueError(f"{what} is not hex: {value!r}") from exc
+    value = bytes(value)
+    if len(value) != 32:
+        raise ValueError(f"{what} must be 32 bytes, got {len(value)}")
+    return value
+
+
+def build_maker_silent_offer(mnemonic, maker_coin, asset_id, offered, requested, *, wallet_index=0):
+    """Build a maker-silent offer that gives XCH for a CAT paid to the maker silently.
+
+    The maker spends ONE XCH coin of its standard wallet: ``offered`` mojos go to
+    the settlement payment puzzle hash (the offered coin), ``requested`` mojos of
+    the CAT ``asset_id`` are requested at the maker's own unlabeled silent payment
+    address (k = 0 of the maker's spend group: the CHIP's ``(p0 amount (p0))``
+    notarized payment, nonce ``Offer.nonce([maker coin ID])``, asserted by the
+    maker's spend), and the rest of the coin goes silently to the maker's change
+    address (k = 1, label 0) — the layout of CHIP-0057 Test Vector 12. No maker
+    fee. The offer is signed for testnet11 (``sign_coin_spends``).
+
+    Args:
+        mnemonic: the maker's BIP-39 phrase. Its HARDENED silent payment keys
+            (``keys_from_mnemonic``) receive the payment and the change; its
+            standard wallet keys at m/12381/8444/2/<wallet_index> own the coin.
+        maker_coin: a coinset coin dict (bare or ``{"coin": ...}``) at the
+            standard puzzle hash of ``wallet_index``.
+        asset_id: the requested CAT's 32-byte asset ID (hex or bytes).
+        offered: XCH mojos offered, above 0 and below the coin's amount.
+        requested: CAT mojos requested, above 0.
+        wallet_index: keyword-only, the coin's wallet index (default 0).
+
+    Keys: the RAW wallet pk/sk go to ``with_silent_payment_keys`` (the SDK facade
+    synthesizes them for the ECDH); the SYNTHETIC pk is curried into the
+    standard spend and the SYNTHETIC sk signs.
+
+    Returns ``{"offer": "offer1...", "nonce", "maker_coin_id", "asset_id" (hex),
+    "offered", "requested", "change", "requested_address" (tspxch...)}``.
+
+    Raises ``ValueError`` for an asset ID that is not 32 bytes, a coin that is not
+    at the wallet index's standard puzzle hash, an offered amount not strictly
+    between 0 and the coin's amount, a requested amount not above 0, or an SDK
+    rejection (with its message).
+    """
+    asset_id = _bytes32(asset_id, "asset_id")
+    coin = coin_from_addition(maker_coin)
+    maker_ph = wallet_puzzle_hash(mnemonic, wallet_index)
+    if bytes(coin.puzzle_hash) != maker_ph:
+        raise ValueError(
+            f"the maker coin's puzzle hash {bytes(coin.puzzle_hash).hex()} is not the standard "
+            f"puzzle hash of wallet index {wallet_index} ({maker_ph.hex()})"
+        )
+    if not 0 < offered < coin.amount:
+        raise ValueError(
+            f"offered must be above 0 and below the maker coin's amount {coin.amount}, got {offered}"
+        )
+    if requested <= 0:
+        raise ValueError(f"requested must be above 0, got {requested}")
+
+    keys = keys_from_mnemonic(mnemonic)
+    wallet_pk, wallet_sk, synthetic_sk = wallet_keys(mnemonic, wallet_index)
+    change = coin.amount - offered
+    nonce = bytes(Offer.nonce([coin.coin_id()]))
+    wrapper = SilentPaymentWrapper(asset_id, None)
+    requested_address = keys.unlabeled_address(SilentPaymentNetwork.Testnet)
+
+    clvm = Clvm()
+    spends = Spends(clvm, maker_ph)
+    spends.add_xch(coin)
+    spends.with_silent_payment_keys(
+        [SilentPaymentRegisteredKey(maker_ph, wallet_pk)],          # RAW keys
+        [SilentPaymentRegisteredSecretKey(maker_ph, wallet_sk)],
+    )
+    # This order puts the CAT payment at k = 0 and the change at k = 1 (label 0).
+    actions = [
+        Action.send(Id.xch(), Constants.settlement_payment_hash(), offered, None),
+        Action.silent_payment_requested(wrapper, requested_address, requested, nonce),
+        Action.silent_payment_send(keys.change_address(SilentPaymentNetwork.Testnet), change, None),
+    ]
+    try:
+        deltas = spends.apply(actions)
+        finished = spends.prepare(deltas, Relation.AssertConcurrent)
+    except ValueError as exc:
+        _raise_zero_key_sum(exc)
+    except Exception as exc:  # any other SDK error: surface its message as ValueError
+        raise ValueError(str(exc)) from exc
+    for pending in finished.pending_spends():
+        finished.insert(
+            pending.coin().coin_id(),
+            clvm.standard_spend(wallet_pk.derive_synthetic(), clvm.delegated_spend(pending.conditions())),
+        )
+    outputs = finished.spend()
+    bundle = build_signed_spend_bundle(clvm.coin_spends(), [synthetic_sk])
+    # The SAME clvm: the requested payments and asset info belong to it. The
+    # maker's spend already asserts the settlement announcement, so no
+    # RequestedPayments.assertions are added again.
+    offer = Offer.from_input_spend_bundle(
+        clvm, bundle, outputs.silent_payment_requests(), outputs.silent_payment_asset_info()
+    )
+    return {
+        "offer": encode_offer(offer.to_spend_bundle()),
+        "nonce": nonce.hex(),
+        "maker_coin_id": bytes(coin.coin_id()).hex(),
+        "asset_id": asset_id.hex(),
+        "offered": offered,
+        "requested": requested,
+        "change": change,
+        "requested_address": requested_address.encode(),
+    }
+
+
+def build_detected_sweep(spend_sk, records, cat_parent_spends, dest_puzzle_hash, fee):
+    """Spend detected silent payment outputs, XCH and CAT, to one standard puzzle hash.
+
+    One transaction (``Spends``) over every detected coin: the CAT outputs go back
+    to the wallet's ordinary CAT at ``dest_puzzle_hash`` (wrapped, hinted with the
+    memo ``(dest_puzzle_hash)`` so a wallet finds it), the XCH outputs less the fee
+    to ``dest_puzzle_hash``. A CAT cannot pay an XCH fee, so a fee needs an XCH
+    record in the sweep (the maker's silent change, in the demo). The coins are
+    bound with ``Relation.AssertConcurrent``.
+
+    Args:
+        spend_sk: the recipient's spend SECRET key (``keys.spend_sk()``). Each
+            coin's one-time key is ``derive_onetime_sk(spend_sk, record["tweak"])``
+            and its SYNTHETIC form is curried into the standard spend and signs.
+        records: ``detections_to_records`` dicts WITH their ``"tweak"`` (in memory
+            only; the tweak never needs to be stored).
+        cat_parent_spends: maps a CAT record's ``parent_coin_id`` (hex) to that
+            parent's block spend ``{coin, puzzle_reveal, solution}`` (a
+            ``coinset.get_block_spends`` entry); the ``Cat`` and its lineage proof
+            are rebuilt from it (``cat_from_parent_spend``).
+        dest_puzzle_hash: the destination standard puzzle hash (32 bytes or hex).
+        fee: the network fee in mojos (``Action.fee`` when above 0).
+
+    Returns ``{"bundle": the signed SDK SpendBundle (opaque to the caller),
+    "spent": [coin ID hex], "expected": [{"id", "parent", "puzzle_hash", "amount",
+    "asset_id" (hex or None)}], "fee": fee}``, ``expected`` being the new coins.
+
+    Raises ``ValueError`` when there is nothing to sweep, when the fee is negative,
+    when fee > 0 and no record is XCH ("a CAT cannot pay an XCH fee"), when the
+    fee is not below the XCH total, when a CAT record has no parent entry or its
+    rebuilt CAT does not match the record, or when the SDK rejects the build.
+    """
+    dest = _bytes32(dest_puzzle_hash, "dest_puzzle_hash")
+    if not records:
+        raise ValueError("nothing to sweep: no detection records")
+    if fee < 0:
+        raise ValueError(f"fee must not be negative, got {fee}")
+    xch_total = sum(r["amount"] for r in records if r["wrapper"] is None)
+    if fee > 0 and xch_total == 0:
+        raise ValueError("a CAT cannot pay an XCH fee: add an XCH detection to the sweep")
+    if fee > 0 and fee >= xch_total:
+        raise ValueError(f"the fee {fee} is not below the XCH swept ({xch_total} mojos)")
+    parents = {_strip(k).lower(): v for k, v in cat_parent_spends.items()}
+
+    clvm = Clvm()
+    spends = Spends(clvm, dest)
+    pk_by_ph = {}
+    synthetic_sks = []
+    spent = []
+    for record in records:
+        onetime_synthetic_sk = derive_onetime_sk(spend_sk, record["tweak"]).derive_synthetic()
+        bare_ph = _bytes32(record["puzzle_hash"], "a record's puzzle_hash")
+        coin = Coin(
+            _bytes32(record["parent_coin_id"], "a record's parent_coin_id"),
+            _bytes32(record["coin_puzzle_hash"], "a record's coin_puzzle_hash"),
+            record["amount"],
+        )
+        if record["wrapper"] is None:
+            if bytes(coin.puzzle_hash) != bare_ph:
+                raise ValueError(f"XCH record {record['coin_id']}: coin puzzle hash is not its puzzle hash")
+            spends.add_xch(coin)
+        else:
+            entry = parents.get(_strip(record["parent_coin_id"]).lower())
+            if entry is None:
+                raise ValueError(
+                    f"CAT record {record['coin_id']} has no parent spend "
+                    f"(parent {record['parent_coin_id']}) to rebuild its lineage from"
+                )
+            parent_spend = coin_spend_from_record(entry["coin"], entry["puzzle_reveal"], entry["solution"])
+            cat = cat_from_parent_spend(parent_spend, coin)
+            if bytes(cat.info.p2_puzzle_hash) != bare_ph:
+                raise ValueError(f"CAT record {record['coin_id']}: the CAT's inner puzzle hash is not its puzzle hash")
+            if bytes(cat.info.asset_id).hex() != record["wrapper"]["asset_id"]:
+                raise ValueError(f"CAT record {record['coin_id']}: the CAT is not in the record's asset")
+            spends.add_cat(cat)
+        pk_by_ph[bare_ph] = onetime_synthetic_sk.public_key()
+        synthetic_sks.append(onetime_synthetic_sk)
+        spent.append(bytes(coin.coin_id()).hex())
+
+    try:
+        deltas = spends.apply([Action.fee(fee)] if fee > 0 else [])
+        finished = spends.prepare(deltas, Relation.AssertConcurrent)
+    except Exception as exc:  # an SDK error: surface its message as ValueError
+        raise ValueError(str(exc)) from exc
+    for pending in finished.pending_spends():
+        synthetic_pk = pk_by_ph.get(bytes(pending.p2_puzzle_hash()))
+        if synthetic_pk is None:
+            raise ValueError(f"no one-time key for pending spend at {bytes(pending.p2_puzzle_hash()).hex()}")
+        finished.insert(
+            pending.coin().coin_id(),
+            clvm.standard_spend(synthetic_pk, clvm.delegated_spend(pending.conditions())),
+        )
+    outputs = finished.spend()
+    bundle = build_signed_spend_bundle(clvm.coin_spends(), synthetic_sks)
+
+    def _coin(c, asset):
+        return {
+            "id": bytes(c.coin_id()).hex(),
+            "parent": bytes(c.parent_coin_info).hex(),
+            "puzzle_hash": bytes(c.puzzle_hash).hex(),
+            "amount": c.amount,
+            "asset_id": asset,
+        }
+
+    expected = [_coin(c, None) for c in outputs.xch()]
+    for asset in outputs.cats():
+        asset_hex = bytes(asset.as_existing()).hex()
+        expected.extend(_coin(cat.coin, asset_hex) for cat in outputs.cat(asset))
+    return {"bundle": bundle, "spent": spent, "expected": expected, "fee": fee}
+
+
+def coin_id_hex(coin) -> str:
+    """The coin ID (hex) of a coinset coin dict (bare or ``{"coin": ...}``), from the SDK.
+
+    ``shared.compute_coin_id`` encodes an amount of 0 as one zero byte instead of
+    Chia's empty atom (a divergence pinned in tests/test_sdk_parity.py), so it
+    gives a wrong ID for a zero-amount coin, such as the CAT settlement coin of a
+    take. The SDK's ``Coin.coin_id()`` is right for every amount.
+    """
+    return bytes(coin_from_addition(coin).coin_id()).hex()
+
+
+_OP_AGG_SIG_ME = 50
+_OP_CREATE_COIN = 51
+_OP_RESERVE_FEE = 52
+_OP_ASSERT_PUZZLE_ANNOUNCEMENT = 63
+
+
+def _program_hex(program) -> str:
+    """An atom as hex; a list (e.g. a memo list) in CLVM text (``unparse``)."""
+    atom = program.to_atom()
+    return bytes(atom).hex() if atom is not None else program.unparse()
+
+
+def _memos_record(memos):
+    """A payment's memos as a list of hex atoms (``None`` without a memo list).
+
+    Never ``str(memos)``: the SDK's ``Program.__str__`` does not return a string.
+    """
+    if memos is None:
+        return None
+    items = memos.to_list()
+    if items is None:
+        return memos.unparse()
+    return [_program_hex(item) for item in items]
+
+
+def _coin_record(coin) -> dict:
+    return {
+        "id": bytes(coin.coin_id()).hex(),
+        "parent": bytes(coin.parent_coin_info).hex(),
+        "puzzle_hash": bytes(coin.puzzle_hash).hex(),
+        "amount": coin.amount,
+    }
+
+
+def _run_conditions(clvm, puzzle_reveal: bytes, solution: bytes) -> list:
+    """The conditions of a spend: its puzzle reveal run on its solution, as consensus does.
+
+    ``[{"opcode": int, "args": [hex atom or CLVM text]}]``. Raises ``ValueError``
+    when the puzzle does not run (for example a CAT listing spend of an offer,
+    which runs only inside a CAT ring).
+    """
+    output = clvm.deserialize(puzzle_reveal).run(clvm.deserialize(solution), _MAX_COST, False)
+    return [
+        {"opcode": items[0].to_int(), "args": [_program_hex(arg) for arg in items[1:]]}
+        for items in (condition.to_list() for condition in output.value.to_list())
+    ]
+
+
+def spend_conditions(block_spend) -> list:
+    """The conditions of one ``get_block_spends`` entry (``{"coin", "puzzle_reveal", "solution"}``).
+
+    The same reader ``inspect_offer`` uses, in one ``Clvm`` per call:
+    ``[{"opcode": int, "args": [hex atom or CLVM text]}]``. Raises ``ValueError``
+    when the spend's puzzle does not run on its solution.
+    """
+    return _run_conditions(
+        Clvm(), bytes.fromhex(_strip(block_spend["puzzle_reveal"])), bytes.fromhex(_strip(block_spend["solution"]))
+    )
+
+
+def cat_puzzle_hash(asset_id, inner_puzzle_hash) -> bytes:
+    """The puzzle hash of a CAT coin of ``asset_id`` around ``inner_puzzle_hash`` (the wheel's).
+
+    Both arguments are 32 bytes, as hex (``0x`` optional) or bytes.
+    """
+    return bytes(_wheel_cat_puzzle_hash(_bytes32(asset_id, "asset ID"), _bytes32(inner_puzzle_hash, "inner puzzle hash")))
+
+
+def settlement_puzzle_hash(asset_id=None) -> bytes:
+    """The settlement payment puzzle hash of offers (``Constants.settlement_payment_hash()``).
+
+    With ``asset_id``, the puzzle hash of the settlement coin of that CAT (the
+    settlement puzzle under the CAT layer).
+    """
+    bare = bytes(Constants.settlement_payment_hash())
+    return bare if asset_id is None else cat_puzzle_hash(asset_id, bare)
+
+
+def inspect_offer(offer_text) -> dict:
+    """Parse an ``offer1...`` text with the SDK's offer parser into plain data.
+
+    The same parse a taker makes (``decode_offer`` + ``Offer.from_spend_bundle``,
+    what Sage's take does), in one ``Clvm``. Returns:
+
+    * ``"requested_xch"``: ``[{"nonce", "payments": [{"puzzle_hash", "amount",
+      "memos": [hex, ...] or None}]}]``
+    * ``"requested_cats"``: ``{asset hex: [notarized payment as above]}``
+    * ``"cat_hidden_puzzle_hashes"``: ``{asset hex: hex or None}`` (asset info)
+    * ``"offered_xch"``: ``[{"id", "parent", "puzzle_hash", "amount"}]``
+    * ``"coin_spends"``: ``[{"id", "parent", "puzzle_hash", "amount",
+      "puzzle_reveal_hash", "standard_synthetic_pk",
+      "conditions": [{"opcode": int, "args": [hex or CLVM text]}] or None}]``:
+      the tree hash of the spend's puzzle reveal (consensus requires it to equal
+      the coin's puzzle hash), the synthetic public key curried into the reveal
+      when it is the standard puzzle (hex, else ``None``), and the conditions
+      from running each spend's puzzle on its solution (``None`` for a spend
+      that does not run on its own, such as the listing of a requested CAT
+      payment, which runs only inside a CAT ring)
+    * ``"aggregated_signature"``: hex
+
+    Raises ``ValueError`` for a text that does not decode as an offer.
+    """
+    try:
+        bundle = decode_offer(str(offer_text).strip())
+    except Exception as exc:  # the SDK raises ValueError for a bad text
+        raise ValueError(f"not an SDK offer text: {exc}") from exc
+    clvm = Clvm()
+    try:
+        offer = Offer.from_spend_bundle(clvm, bundle)
+    except Exception as exc:
+        raise ValueError(f"the offer does not parse: {exc}") from exc
+    requested = offer.requested_payments()
+
+    def notarized(np):
+        return {
+            "nonce": bytes(np.nonce).hex(),
+            "payments": [
+                {"puzzle_hash": bytes(p.puzzle_hash).hex(), "amount": p.amount, "memos": _memos_record(p.memos)}
+                for p in np.payments
+            ],
+        }
+
+    asset_info = offer.asset_info()
+    cat_ids = [bytes(a) for a in requested.cat_asset_ids()]
+    cat_ids += [bytes(a) for a in asset_info.cat_asset_ids() if bytes(a) not in cat_ids]
+    hidden = {}
+    for asset in cat_ids:
+        value = asset_info.cat_hidden_puzzle_hash(asset)
+        hidden[asset.hex()] = None if value is None else bytes(value).hex()
+
+    coin_spends = []
+    for cs in bundle.coin_spends:
+        record = _coin_record(cs.coin)
+        puzzle = clvm.deserialize(bytes(cs.puzzle_reveal))
+        record["puzzle_reveal_hash"] = bytes(puzzle.tree_hash()).hex()
+        record["standard_synthetic_pk"] = _standard_synthetic_pk(clvm, puzzle)
+        try:
+            record["conditions"] = _run_conditions(clvm, bytes(cs.puzzle_reveal), bytes(cs.solution))
+        except ValueError:  # does not run on its own (a CAT listing spend)
+            record["conditions"] = None
+        coin_spends.append(record)
+
+    return {
+        "requested_xch": [notarized(np) for np in requested.xch()],
+        "requested_cats": {
+            bytes(asset).hex(): [notarized(np) for np in requested.cats(asset)]
+            for asset in requested.cat_asset_ids()
+        },
+        "cat_hidden_puzzle_hashes": hidden,
+        "offered_xch": [_coin_record(c) for c in offer.offered_xch()],
+        "coin_spends": coin_spends,
+        "aggregated_signature": bytes(bundle.aggregated_signature.to_bytes()).hex(),
+    }
+
+
+def _standard_synthetic_pk(clvm, puzzle):
+    """The synthetic public key (hex) curried into a standard-puzzle reveal, else ``None``.
+
+    The standard puzzle (``p2_delegated_puzzle_or_hidden_puzzle``) curries one
+    argument, the synthetic public key. The module is recognized by its tree hash,
+    taken from the SDK's own standard puzzle.
+    """
+    curried = puzzle.uncurry()
+    if curried is None or len(curried.args) != 1:
+        return None
+    reference = clvm.standard_spend(PublicKey.infinity(), clvm.delegated_spend([])).puzzle.uncurry()
+    if bytes(curried.program.tree_hash()) != bytes(reference.program.tree_hash()):
+        return None
+    atom = curried.args[0].to_atom()
+    return None if atom is None or len(bytes(atom)) != 48 else bytes(atom).hex()
+
+
+def _clvm_int(atom_hex: str) -> int:
+    """A CLVM integer atom (signed big-endian; empty is 0)."""
+    return int.from_bytes(bytes.fromhex(atom_hex), "big", signed=True) if atom_hex else 0
+
+
+def check_maker_offer(offer_text, mnemonic, maker_coin, asset_id, offered, requested, *, wallet_index=0):
+    """Check a maker-silent offer text against CHIP-0057's settlement rule.
+
+    Recomputes **DeriveSettlementOutputs** for the maker's one-coin spend group
+    (``SilentPayments.derive_settlement_outputs``: the CAT payment at k = 0 to
+    the maker's unlabeled address, settled; the change at k = 1 to its change
+    address, label 0, not settled; nonce ``Offer.nonce([maker coin ID])``) and
+    compares the offer file with it, then checks the maker's signature over the
+    consensus message ``message || coin_id || testnet11 genesis``.
+
+    The maker spend is bound to the maker: its puzzle reveal must hash to the
+    maker coin's puzzle hash and be the standard puzzle of the maker's own
+    synthetic key (derived from ``mnemonic`` at ``wallet_index``), every
+    AGG_SIG_ME must name that key, and the signature is verified under that key,
+    never under keys the file names.
+
+    Args as ``build_maker_silent_offer``: the group coin is built with the
+    SYNTHETIC wallet sk (``SilentPaymentGroupCoin.from_coin`` refuses a raw key).
+
+    Returns ``[{"name", "ok", "detail"}]``, never raising for a bad offer: a text
+    that does not decode is the failing check "offer text decodes as an SDK
+    offer" and the other checks are then skipped; conditions that do not parse
+    as the checks read them (a short CREATE_COIN, an AGG_SIG_ME with an extra
+    argument or an invalid public key, ...) are the failing check "the offer's
+    conditions parse", after the checks made before the error.
+    """
+    checks = []
+
+    def check(name, ok, detail=""):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        return bool(ok)
+
+    try:
+        info = inspect_offer(offer_text)
+    except Exception as exc:  # inspect_offer raises ValueError; anything else fails the same check
+        check("offer text decodes as an SDK offer", False, str(exc))
+        return checks
+    check("offer text decodes as an SDK offer", True)
+
+    asset = _bytes32(asset_id, "asset_id")
+    coin = coin_from_addition(maker_coin)
+    maker_id = bytes(coin.coin_id())
+    keys = keys_from_mnemonic(mnemonic)
+    _wallet_pk, _wallet_sk, synthetic_sk = wallet_keys(mnemonic, wallet_index)
+    maker_pk = synthetic_sk.public_key()             # the maker's SYNTHETIC public key
+    maker_synthetic_pk = bytes(maker_pk.to_bytes())
+    wrapper = SilentPaymentWrapper(asset, None)
+    nonce = bytes(Offer.nonce([maker_id]))
+    change = coin.amount - offered
+    settlement_ph = bytes(Constants.settlement_payment_hash())
+    try:
+        derived = SilentPayments.derive_settlement_outputs(
+            [SilentPaymentGroupCoin.from_coin(coin, synthetic_sk, None)],       # SYNTHETIC sk
+            [
+                SilentPaymentSettlementRecipient(
+                    keys.scan_pk(), keys.unlabeled_address(SilentPaymentNetwork.Testnet).spend_pk,
+                    wrapper, True, requested,
+                ),
+                SilentPaymentSettlementRecipient(
+                    keys.scan_pk(), keys.change_address(SilentPaymentNetwork.Testnet).spend_pk,
+                    None, False, change,
+                ),
+            ],
+            [],
+            nonce,
+        )
+        settlement_output = bytes(derived.settlement_outputs[0])
+        announcement = bytes(derived.announcements[0])
+        (change_output,) = derived.group_outputs
+    except Exception as exc:  # e.g. a change amount that is not positive
+        check("the CHIP-0057 settlement outputs derive for the maker's group", False, str(exc))
+        return checks
+
+    # Everything below reads the offer's own conditions: a malformed one (a
+    # CREATE_COIN without an amount, an AGG_SIG_ME with an extra argument or an
+    # invalid public key) is the failing check "the offer's conditions parse".
+    try:
+        # The request.
+        check("no XCH is requested", info["requested_xch"] == [], f"{len(info['requested_xch'])} XCH request(s)")
+        cats = info["requested_cats"]
+        one_cat = check(
+            "exactly one CAT notarized payment, in the asset",
+            list(cats) == [asset.hex()] and len(cats[asset.hex()]) == 1,
+            f"requested assets {sorted(cats)}",
+        )
+        notarized = cats[asset.hex()][0] if one_cat else None
+        check(
+            "its nonce is Offer.nonce of the maker coin",
+            notarized is not None and notarized["nonce"] == nonce.hex(),
+            "" if notarized is None else f"nonce {notarized['nonce']}",
+        )
+        payment_ok, detail = False, "no single CAT notarized payment"
+        if notarized is not None and len(notarized["payments"]) == 1:
+            payment = notarized["payments"][0]
+            p0 = payment["puzzle_hash"]
+            payment_ok = (
+                payment["amount"] == requested
+                and payment["memos"] == [p0]
+                and bytes(wrapper.wrap(bytes.fromhex(p0))) == settlement_output
+            )
+            detail = f"({p0}, {payment['amount']}, {payment['memos']}); derived wrap(W, p0) {settlement_output.hex()}"
+        check("the payment is (p0, requested, (p0)) and wrapping p0 gives the derived settlement output",
+              payment_ok, detail)
+        check("the asset has no hidden puzzle hash", info["cat_hidden_puzzle_hashes"].get(asset.hex()) is None)
+
+        # The offered coin.
+        offered_coins = info["offered_xch"]
+        check(
+            "exactly one offered XCH coin, at the settlement payment hash, for the offered amount, "
+            "child of the maker coin",
+            len(offered_coins) == 1
+            and offered_coins[0]["puzzle_hash"] == settlement_ph.hex()
+            and offered_coins[0]["amount"] == offered
+            and offered_coins[0]["parent"] == maker_id.hex(),
+            f"{offered_coins}",
+        )
+
+        # The maker coin's spend.
+        maker_spends = [s for s in info["coin_spends"] if s["id"] == maker_id.hex()]
+        maker_spend = maker_spends[0] if len(maker_spends) == 1 else None
+        coin_ph = bytes(coin.puzzle_hash).hex()
+        check(
+            "the maker spend's puzzle reveal hashes to the maker coin's puzzle hash",
+            maker_spend is not None and maker_spend["puzzle_reveal_hash"] == coin_ph,
+            f"{len(maker_spends)} maker spend(s)" if maker_spend is None
+            else f"reveal {maker_spend['puzzle_reveal_hash']}; coin {coin_ph}",
+        )
+        check(
+            f"the maker spend's puzzle is the standard puzzle of the maker's index-{wallet_index} synthetic key",
+            maker_spend is not None and maker_spend["standard_synthetic_pk"] == maker_synthetic_pk.hex(),
+            "" if maker_spend is None else f"curried key {maker_spend['standard_synthetic_pk']}",
+        )
+        conditions = maker_spend["conditions"] if maker_spend is not None else None
+        conditions = conditions or []
+        asserted = [c["args"][0] for c in conditions if c["opcode"] == _OP_ASSERT_PUZZLE_ANNOUNCEMENT]
+        check(
+            "the maker coin spend asserts exactly one puzzle announcement, equal to the derived one",
+            asserted == [announcement.hex()],
+            f"asserted {asserted}; derived {announcement.hex()}",
+        )
+        created = [(c["args"][0], _clvm_int(c["args"][1])) for c in conditions if c["opcode"] == _OP_CREATE_COIN]
+        change_coin = (bytes(change_output.puzzle_hash).hex(), change)
+        check(
+            "the maker coin spend creates the change at the derived k = 1 puzzle hash, for the coin amount "
+            "less the offered amount",
+            change_output.k == 1 and change_output.wrapper is None and change_coin in created
+            and change_output.amount == change,
+            f"derived k {change_output.k} {change_coin[0]}; created {created}",
+        )
+        check(
+            "the maker coin spend creates no other coin",
+            len(maker_spends) == 1 and sorted(created) == sorted([change_coin, (settlement_ph.hex(), offered)]),
+            f"created {created}",
+        )
+        others = [s for s in info["coin_spends"] if s["id"] != maker_id.hex()]
+        listing_hashes = {settlement_ph.hex(), bytes(wrapper.wrap(settlement_ph)).hex()}
+        check(
+            "the bundle holds the maker coin spend and only zero-amount settlement listing spends besides",
+            len(maker_spends) == 1
+            and all(s["amount"] == 0 and s["puzzle_hash"] in listing_hashes for s in others),
+            f"{len(maker_spends)} maker spend(s), others {[(s['puzzle_hash'], s['amount']) for s in others]}",
+        )
+
+        # The signature, over the consensus message (message || coin id ||
+        # additional data), under the maker's own synthetic key: the keys the file
+        # names are only compared with it.
+        named, augmented, bare = [], [], []
+        for spend in info["coin_spends"]:
+            for condition in spend["conditions"] or []:
+                if condition["opcode"] == _OP_AGG_SIG_ME:
+                    pk_hex, message_hex = condition["args"]
+                    named.append(bytes(PublicKey.from_bytes(bytes.fromhex(pk_hex)).to_bytes()))
+                    bare.append(bytes.fromhex(message_hex))
+                    augmented.append(bytes.fromhex(message_hex) + bytes.fromhex(spend["id"]) + shared.TESTNET11_GENESIS)
+        check(
+            f"every AGG_SIG_ME in the offer names the maker's index-{wallet_index} synthetic key",
+            bool(named) and all(pk == maker_synthetic_pk for pk in named),
+            f"{len(named)} AGG_SIG_ME condition(s), "
+            f"{sum(1 for pk in named if pk != maker_synthetic_pk)} naming another key",
+        )
+        signature = Signature.from_bytes(bytes.fromhex(info["aggregated_signature"]))
+        maker_pks = [maker_pk] * len(augmented)
+        check(
+            "the aggregated signature verifies under the maker's synthetic key over message || coin_id || "
+            "testnet11 genesis",
+            bool(augmented) and PublicKey.aggregate_verify(maker_pks, augmented, signature),
+            f"{len(augmented)} AGG_SIG_ME condition(s)",
+        )
+        check(
+            "the same signature does not verify over the bare messages",
+            bool(bare) and not PublicKey.aggregate_verify(maker_pks, bare, signature),
+        )
+    except Exception as exc:  # any parse error of the offer's conditions
+        check("the offer's conditions parse", False, f"{type(exc).__name__}: {exc}")
+        return checks
+    check("the offer's conditions parse", True)
+    return checks
+
+
+def bundle_coin_flows(bundle) -> dict:
+    """What a signed SDK ``SpendBundle`` spends and creates, read from the bundle itself.
+
+    Runs every coin spend's puzzle reveal on its solution (as consensus does; a
+    CAT spend's CREATE_COINs come out under the CAT layer). Returns
+    ``{"spent": [coin], "created": [coin], "reserve_fee": mojos}``, each coin
+    ``{"id", "parent", "puzzle_hash", "amount"}``; a created coin's parent is the
+    coin whose spend made it. Raises ``ValueError`` when a spend does not run or a
+    CREATE_COIN does not parse.
+    """
+    clvm = Clvm()
+    spent, created, reserve_fee = [], [], 0
+    for cs in bundle.coin_spends:
+        coin = cs.coin
+        spent.append(_coin_record(coin))
+        for condition in _run_conditions(clvm, bytes(cs.puzzle_reveal), bytes(cs.solution)):
+            args = condition["args"]
+            if condition["opcode"] == _OP_CREATE_COIN:
+                if len(args) < 2:
+                    raise ValueError(f"a CREATE_COIN of coin {bytes(coin.coin_id()).hex()} has no amount")
+                child = Coin(coin.coin_id(), _bytes32(args[0], "a CREATE_COIN puzzle hash"), _clvm_int(args[1]))
+                created.append(_coin_record(child))
+            elif condition["opcode"] == _OP_RESERVE_FEE and args:
+                reserve_fee += _clvm_int(args[0])
+    return {"spent": spent, "created": created, "reserve_fee": reserve_fee}
+
+
+def bundle_bytes(bundle) -> bytes:
+    """The serialized SDK ``SpendBundle`` (what ``scripts/node_cost.py`` reads)."""
+    return bytes(bundle.to_bytes())
+
+
+def bundle_id(bundle) -> str:
+    """The spend bundle's ID: the hex of ``SpendBundle.hash()``."""
+    return bytes(bundle.hash()).hex()
+
+
+def wheel_spend_bundle_cost(bundle) -> int:
+    """The wheel's cost of a bundle (``spend_bundle_cost``): a sanity check only.
+
+    A node charges slightly more (the block generator's own bytes); the fee uses
+    the node-exact cost from ``scripts/node_cost.py``.
+    """
+    return int(spend_bundle_cost(bundle.coin_spends))
+
+
+def check_bundle_in_simulator(bundle, coins) -> None:
+    """Check that a bundle is accepted: a fresh SDK ``Simulator`` holding ``coins``.
+
+    ``coins`` are coinset coin dicts (bare or ``{"coin": ...}``) of the coins the
+    bundle spends. The simulator runs the CLVM, checks the conditions and validates
+    AGG_SIG_ME with testnet11 data, so a bare-message signature (one not over the
+    consensus message) is caught.
+    Raises ``ValueError`` with the simulator's message on a rejection.
+    """
+    sim = Simulator()
+    for coin in coins:
+        sim.insert_coin(coin_from_addition(coin))
+    try:
+        sim.new_transaction(bundle)
+    except Exception as exc:  # the simulator's rejection
+        raise ValueError(f"the simulator rejects the bundle: {exc}") from exc
+
+
+def sdk_wheel_version() -> str:
+    """The installed chia_wallet_sdk wheel's version (e.g. ``0.36.0+g9abcf704``)."""
+    return importlib.metadata.version("chia_wallet_sdk")

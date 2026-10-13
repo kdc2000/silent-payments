@@ -2139,6 +2139,7 @@ name = "sp-client"
 version = "0.1.0"
 dependencies = [
  "chia-bls 0.41.1",
+ "chia-protocol",
  "clap",
  "futures-util",
  "hex",
@@ -2167,6 +2168,7 @@ dependencies = [
  "clvm-utils",
  "hex",
  "num-bigint",
+ "serde_json",
  "sha2",
 ]
 

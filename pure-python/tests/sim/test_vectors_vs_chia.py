@@ -1,7 +1,7 @@
 """The new test vectors against chia-blockchain's own offer and CAT code.
 
 tests/data/chip-0057-test_vectors.json is computed by this directory's
-implementation. Here chia-blockchain is the oracle for the values that an
+implementation. Here chia-blockchain is the reference for the values that an
 offer or a CAT wallet also computes:
 
 - Every notarized payment of Vectors 12 and 13, and of Vector 13's two

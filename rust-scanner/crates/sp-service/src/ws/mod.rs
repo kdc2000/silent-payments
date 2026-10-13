@@ -12,7 +12,7 @@ use tokio::sync::broadcast;
 
 use crate::block_reader::ChiaBlockReader;
 use crate::config::ServiceConfig;
-use crate::tweak_index::TweakIndex;
+use crate::tweak_index::{BlockTweakData, TweakIndex};
 use messages::{ClientMessage, CoinStatusEntry, ServerMessage};
 
 /// Shared application state accessible by all WebSocket handlers.
@@ -28,6 +28,23 @@ pub struct AppState {
     /// Optional Chia full node DB reader for coin_record queries (UTXO-aware mode).
     /// None if the Chia DB is unavailable (tests, offline mode).
     pub chia_db: Option<std::sync::Mutex<ChiaBlockReader>>,
+}
+
+/// Build the `BlockData` message for one height: its tweak points and outputs
+/// (`data`) and the wrapper list stored for the same height.
+///
+/// Every route that sends a block (GetBlock, GetBlockRange, both branches of
+/// GetBlockRangeUtxo, the live push) builds it here, so none can send tweak
+/// points without the wrapper list of their block. A client that receives a
+/// block without its list misses every CAT payment in it, silently.
+pub fn block_data_message(
+    index: &TweakIndex,
+    height: u32,
+    data: BlockTweakData,
+) -> Result<ServerMessage, Box<dyn std::error::Error>> {
+    let (tweaks, outputs) = data;
+    let wrappers = index.get_block_wrappers(height)?;
+    Ok(ServerMessage::from_block_tweaks(height, &tweaks, &outputs, &wrappers))
 }
 
 /// Create the axum router with the WebSocket endpoint.
@@ -152,11 +169,11 @@ fn handle_client_message(state: &AppState, text: &str) -> (Vec<ServerMessage>, b
     match client_msg {
         ClientMessage::GetBlock { height } => {
             let index = state.tweak_index.lock().unwrap_or_else(|e| e.into_inner());
-            match index.get_block_tweaks(height) {
-                Ok(Some((tweaks, outputs))) => (
-                    vec![ServerMessage::from_block_tweaks(height, &tweaks, &outputs)],
-                    false,
-                ),
+            let msg = index.get_block_tweaks(height).and_then(|data| {
+                data.map(|data| block_data_message(&index, height, data)).transpose()
+            });
+            match msg {
+                Ok(Some(msg)) => (vec![msg], false),
                 Ok(None) => (
                     vec![ServerMessage::Error {
                         message: format!("block {} not indexed", height),
@@ -193,11 +210,11 @@ fn handle_client_message(state: &AppState, text: &str) -> (Vec<ServerMessage>, b
             let index = state.tweak_index.lock().unwrap_or_else(|e| e.into_inner());
             let mut responses = Vec::new();
             for height in start..=end {
-                match index.get_block_tweaks(height) {
-                    Ok(Some((tweaks, outputs))) => {
-                        responses
-                            .push(ServerMessage::from_block_tweaks(height, &tweaks, &outputs));
-                    }
+                let msg = index.get_block_tweaks(height).and_then(|data| {
+                    data.map(|data| block_data_message(&index, height, data)).transpose()
+                });
+                match msg {
+                    Ok(Some(msg)) => responses.push(msg),
                     Ok(None) => {
                         // Skip heights not yet indexed
                     }
@@ -257,12 +274,15 @@ fn handle_client_message(state: &AppState, text: &str) -> (Vec<ServerMessage>, b
                 Some(chia_lock) => {
                     let chia_reader = chia_lock.lock().unwrap_or_else(|e| e.into_inner());
                     for height in start..=end {
-                        match index.get_block_tweaks_utxo_aware(height, &chia_reader) {
-                            Ok(Some((tweaks, outputs))) => {
-                                responses.push(ServerMessage::from_block_tweaks(
-                                    height, &tweaks, &outputs,
-                                ));
-                            }
+                        // Tweak points are filtered; the wrapper list is sent whole.
+                        let msg = index
+                            .get_block_tweaks_utxo_aware(height, &chia_reader)
+                            .and_then(|data| {
+                                data.map(|data| block_data_message(&index, height, data))
+                                    .transpose()
+                            });
+                        match msg {
+                            Ok(Some(msg)) => responses.push(msg),
                             Ok(None) => {}
                             Err(e) => {
                                 responses.push(ServerMessage::Error {
@@ -276,12 +296,12 @@ fn handle_client_message(state: &AppState, text: &str) -> (Vec<ServerMessage>, b
                 None => {
                     // Fallback: regular (non-UTXO-aware) block range
                     for height in start..=end {
-                        match index.get_block_tweaks(height) {
-                            Ok(Some((tweaks, outputs))) => {
-                                responses.push(ServerMessage::from_block_tweaks(
-                                    height, &tweaks, &outputs,
-                                ));
-                            }
+                        let msg = index.get_block_tweaks(height).and_then(|data| {
+                            data.map(|data| block_data_message(&index, height, data))
+                                .transpose()
+                        });
+                        match msg {
+                            Ok(Some(msg)) => responses.push(msg),
                             Ok(None) => {}
                             Err(e) => {
                                 responses.push(ServerMessage::Error {

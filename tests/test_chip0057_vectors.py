@@ -29,10 +29,16 @@ What is checked, every value against the JSON:
 
 The payment vectors of the Extension to CATs (``NEW_PAYMENT_NAMES``, Vectors 9
 to 11: CAT payments) and the payments through settlement coins in the list
-``settlement_payments`` (``NEW_SETTLEMENT_NAMES``, Vectors 12 and 13) are known
-entries of the file, checked by ``test_vectors_file_shape``; they are
-reproduced through the SDK once the SDK's Python API supports them. The pure-Python
-reference recomputes every value of them.
+``settlement_payments`` (``NEW_SETTLEMENT_NAMES``, Vectors 12 and 13) are
+reproduced through the SDK: the detection side here, through the adapter (each
+output at its wrapped puzzle hash, the vector's tweak point and wrapper list;
+every detection with its k, label, wrapper, bare and on-chain puzzle hashes and
+spend tweak; nothing found without the wrapper list), the sender side in the
+SDK's own vector walker and pyo3 tests. The pure-Python reference recomputes
+every value of them.
+
+The file is pinned: its sha256 (``VECTORS_SHA256``, the constant the SDK's and
+the crates' loaders use) is checked on its bytes before it is parsed.
 
 NOT observable through the SDK's Python API, so not asserted on their own: an
 output's ``shared_secret`` and bare ``t_k`` (the API exposes neither). ``t_k`` is
@@ -43,6 +49,7 @@ Offline: no chain I/O. The SDK may be imported here (tests/ is not scanned by
 ``test_sole_sdk_importer``).
 """
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -59,7 +66,22 @@ PURE_PYTHON_VECTORS = (
     / "pure-python" / "tests" / "data" / "chip-0057-test_vectors.json"
 )
 
-VECTORS = json.loads(VECTORS_PATH.read_text())
+# The sha256 of the CHIP-0057 vectors file (the same pin as the SDK's and the
+# crates' loaders). Checked on the file's bytes BEFORE they are parsed.
+VECTORS_SHA256 = "c4fc3a776dd1805c0e2ea5bef486d17c68e8742e067131968eb0794bc0f85fb8"
+
+
+def _load_vectors(path: Path) -> dict:
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    assert digest == VECTORS_SHA256, (
+        f"{path}: sha256 {digest} is not the pinned {VECTORS_SHA256} — the vectors "
+        "file changed; re-copy it from the chips repo and update the pin everywhere"
+    )
+    return json.loads(data)
+
+
+VECTORS = _load_vectors(VECTORS_PATH)
 
 # The XCH payment vectors, in file order, and the entries added after them.
 XCH_PAYMENT_NAMES = [
@@ -81,8 +103,9 @@ NEW_SETTLEMENT_NAMES = [
     "vector_13_taker_silent_offer",
 ]
 
-# Vectors 9 to 13 (CATs, settlement coins) are reproduced through the SDK
-# once the SDK's Python API supports them; until then this module checks the six XCH payment vectors.
+# The six XCH payment vectors, checked on both sides by the parametrized tests
+# below. Vectors 9 to 13 (CATs, settlement coins) have their own tests, through
+# the adapter, further down.
 PAYMENTS = [p for p in VECTORS["payments"] if p["name"] in XCH_PAYMENT_NAMES]
 
 # The order r of the BLS12-381 G1 group (CHIP-0057 "Definitions").
@@ -166,7 +189,11 @@ def test_vectors_copy_matches_pure_python_copy():
 
 
 def test_vectors_file_shape():
-    """The file is the CHIP-0057 v0 vector set this module knows how to read."""
+    """The file is the CHIP-0057 v0 vector set this module knows how to read.
+
+    Every entry is reproduced here: the XCH payment vectors by the parametrized
+    tests, Vectors 9 to 11 (``NEW_PAYMENT_NAMES``) and 12 and 13
+    (``NEW_SETTLEMENT_NAMES``) by their own tests through the adapter."""
     assert VECTORS["chip"] == "CHIP-0057"
     assert VECTORS["address_version"] == shared.SP_ADDRESS_VERSION == 0
     assert [p["name"] for p in VECTORS["payments"]] == XCH_PAYMENT_NAMES + NEW_PAYMENT_NAMES
@@ -326,13 +353,217 @@ def test_payment_vector_scan_and_spend_tweaks(payment):
                 "coin_id": bytes(coin.coin_id()).hex(),
                 "parent_coin_id": bytes(coin.parent_coin_info).hex(),
                 "puzzle_hash": output["puzzle_hash"],
+                "coin_puzzle_hash": output["puzzle_hash"],  # XCH: the coin is not wrapped
                 "amount": coin.amount,
                 "block_height": 7,
                 "k": output["k"],
                 "label": output["recipient"]["label"],
                 "tweak": output["spend_tweak"],
+                "wrapper": None,
             }
             assert output["onetime_sk"] not in json.dumps(record)
+
+
+# --------------------------------------------------------------------------
+# payments in CATs and through settlement coins — recipient side, through the adapter
+# --------------------------------------------------------------------------
+
+def _any_payment(name: str) -> dict:
+    """A payment entry by name, from ``payments`` or ``settlement_payments``."""
+    for entry in VECTORS["payments"] + VECTORS["settlement_payments"]:
+        if entry["name"] == name:
+            return entry
+    raise KeyError(name)
+
+
+def _wrapper(entry):
+    """An SDK SilentPaymentWrapper from a vector's wrapper (None for XCH)."""
+    if entry is None:
+        return None
+    hidden = entry["hidden_puzzle_hash"]
+    return sdk.SilentPaymentWrapper(
+        _h(entry["asset_id"]), None if hidden is None else _h(hidden)
+    )
+
+
+def _wrapped_output_coin(payment: dict, index: int) -> "sdk.Coin":
+    """The on-chain coin of output ``index``: at its wrapped puzzle hash, with its amount.
+
+    The parent is the first input's coin id (the vectors give no whole coins).
+    """
+    output = payment["outputs"][index]
+    return sdk.Coin(
+        _h(payment["inputs"][0]["coin_id"]), _h(output["wrapped_puzzle_hash"]), output["amount"]
+    )
+
+
+def _wrapped_tweak_data(payment: dict, wrappers=None) -> "sdk.TweakData":
+    """TweakData of a vector: its tweak point, every output at its wrapped puzzle
+    hash, and the given wrapper list (the vector's ``wrapper_list`` by default;
+    ``[]`` gives the two-argument TweakData of a scanner without the list)."""
+    outputs = []
+    for index in range(len(payment["outputs"])):
+        coin = _wrapped_output_coin(payment, index)
+        outputs.append(
+            sdk.OutputMeta(coin.puzzle_hash, coin.coin_id(), coin.amount, coin.parent_coin_info)
+        )
+    tweak_points = [_pk(payment["tweak_point"])]
+    if wrappers is None:
+        wrappers = [_wrapper(w) for w in payment["wrapper_list"]]
+    if not wrappers:
+        return sdk.TweakData(tweak_points, outputs)
+    return sdk.TweakData.with_wrappers(tweak_points, outputs, wrappers)
+
+
+def _scan_records(payment: dict, tweak_data, recipient: dict) -> list:
+    """Scan through the adapter with the scan secret key and spend PUBLIC key."""
+    scan_sk = _sk(recipient["scan_sk"])
+    detections = sdk_adapter.scan_from_tweaks(
+        scan_sk,
+        _pk(recipient["spend_pk"]),
+        tweak_data,
+        sdk_adapter.label_registry(scan_sk, []),
+        shared.K_MAX,
+    )
+    return sdk_adapter.detections_to_records(detections, block_height=9)
+
+
+def _check_record(payment: dict, index: int, record: dict) -> None:
+    """A record matches output ``index`` of a vector, and its tweak opens the coin."""
+    output = payment["outputs"][index]
+    coin = _wrapped_output_coin(payment, index)
+    assert record == {
+        "coin_id": bytes(coin.coin_id()).hex(),
+        "parent_coin_id": payment["inputs"][0]["coin_id"],
+        "puzzle_hash": output["puzzle_hash"],
+        "coin_puzzle_hash": output["wrapped_puzzle_hash"],
+        "amount": output["amount"],
+        "block_height": 9,
+        "k": output["k"],
+        "label": output["recipient"]["label"],
+        "tweak": output["spend_tweak"],
+        "wrapper": output["wrapper"],
+    }
+    onetime_sk = sdk_adapter.derive_onetime_sk(_sk(output["recipient"]["spend_sk"]), record["tweak"])
+    assert onetime_sk.to_bytes().hex() == output["onetime_sk"]
+    assert _puzzle_hash_of_onetime_sk(onetime_sk).hex() == output["puzzle_hash"]
+    assert output["onetime_sk"] not in json.dumps(record)
+
+
+def test_vector_9_cat_payment_through_the_adapter():
+    """Test Vector 9 from the pinned JSON through the adapter: one record with
+    k 0, no label, the CAT's wrapper, the bare one-time puzzle hash, the wrapped
+    on-chain puzzle hash and the spend tweak; the tweak and the spend secret key
+    give the one-time key. Without the wrapper list nothing is found."""
+    payment = _any_payment("vector_9_cat_payment")
+    output = payment["outputs"][0]
+    recipient = output["recipient"]
+
+    records = _scan_records(payment, _wrapped_tweak_data(payment), recipient)
+    assert len(records) == 1
+    record = records[0]
+    assert record["k"] == 0
+    assert record["label"] is None
+    assert record["wrapper"] == {
+        "asset_id": "a031232e72df4aa270c253a530b9b0d782d46ac7b5dad63c2aa37690bbb37f6d",
+        "hidden_puzzle_hash": None,
+    }
+    assert record["puzzle_hash"] == output["puzzle_hash"] == output["cat_inner_puzzle_hash"]
+    assert record["coin_puzzle_hash"] == output["wrapped_puzzle_hash"]
+    assert record["coin_puzzle_hash"] != record["puzzle_hash"]
+    _check_record(payment, 0, record)
+
+    # A scanner without the block's wrapper list does not find the CAT output.
+    assert payment["negative_controls"]["detections_without_wrapper_list"] == 0
+    assert _scan_records(payment, _wrapped_tweak_data(payment, wrappers=[]), recipient) == []
+
+
+def test_vector_10_one_k_across_assets_through_the_adapter():
+    """Test Vector 10 through the adapter: an XCH coin and a CAT coin in one group
+    give one tweak point, and one recipient's outputs are counted with one k across
+    assets — the CAT output at k 0, the XCH output at k 1. Without the wrapper list
+    the scan stops at k 0 and finds nothing."""
+    payment = _any_payment("vector_10_mixed_xch_cat_group")
+    recipient = payment["outputs"][0]["recipient"]
+    assert [i["wrapper"] is None for i in payment["inputs"]] == [True, False]
+
+    records = _scan_records(payment, _wrapped_tweak_data(payment), recipient)
+    assert sorted(r["k"] for r in records) == [0, 1]
+    by_k = {r["k"]: r for r in records}
+    assert by_k[0]["wrapper"] == {
+        "asset_id": "3feecf0ec93ab7762eba27d1643c3921535562e313e9c6b088ca3342860fd34a",
+        "hidden_puzzle_hash": None,
+    }
+    assert by_k[1]["wrapper"] is None
+    assert by_k[1]["coin_puzzle_hash"] == by_k[1]["puzzle_hash"]
+    for index, output in enumerate(payment["outputs"]):
+        _check_record(payment, index, by_k[output["k"]])
+
+    assert payment["negative_controls"]["detections_without_wrapper_list"] == 0
+    assert _scan_records(payment, _wrapped_tweak_data(payment, wrappers=[]), recipient) == []
+
+
+def test_vector_11_revocable_cat_through_the_adapter():
+    """Test Vector 11 through the adapter: the revocable CAT output is found under
+    the wrapper with its hidden puzzle hash, and not under the plain-CAT wrapper of
+    the same asset (nor with no wrapper list)."""
+    payment = _any_payment("vector_11_revocable_cat")
+    output = payment["outputs"][0]
+    recipient = output["recipient"]
+
+    (record,) = _scan_records(payment, _wrapped_tweak_data(payment), recipient)
+    assert record["wrapper"]["hidden_puzzle_hash"] == (
+        "e5380d52cb3751ed5b07ceb5dc8eaf48335196e6e2847159c77354fad8372c3e"
+    )
+    _check_record(payment, 0, record)
+
+    plain = sdk.SilentPaymentWrapper(_h(output["wrapper"]["asset_id"]), None)
+    assert bytes(plain.wrap(_h(output["puzzle_hash"]))).hex() == (
+        payment["negative_controls"]["plain_cat_wrapped_puzzle_hash"]
+    )
+    assert payment["negative_controls"]["detections_with_plain_cat_wrapper"] == 0
+    assert _scan_records(payment, _wrapped_tweak_data(payment, wrappers=[plain]), recipient) == []
+    assert _scan_records(payment, _wrapped_tweak_data(payment, wrappers=[]), recipient) == []
+
+
+SETTLEMENTS = [_any_payment(name) for name in NEW_SETTLEMENT_NAMES]
+
+
+@pytest.mark.parametrize("payment", SETTLEMENTS, ids=NEW_SETTLEMENT_NAMES)
+def test_settlement_vector_detections_through_the_adapter(payment):
+    """Test Vectors 12 and 13 through the adapter: every output (the settled one,
+    a child of the settlement coin, and the group's own output) is found at its
+    wrapped puzzle hash with the vector's tweak point and wrapper list; without
+    the list only the outputs before the first CAT output are found."""
+    recipient = payment["outputs"][0]["recipient"]
+    assert {o["recipient"]["scan_sk"] for o in payment["outputs"]} == {recipient["scan_sk"]}
+
+    records = _scan_records(payment, _wrapped_tweak_data(payment), recipient)
+    assert len(records) == len(payment["outputs"])
+    by_k = {r["k"]: r for r in records}
+    for index, output in enumerate(payment["outputs"]):
+        _check_record(payment, index, by_k[output["k"]])
+    # The settlement outputs and the group outputs are all of the outputs.
+    assert sorted(r["coin_puzzle_hash"] for r in records) == sorted(
+        payment["settlement_outputs"] + payment["group_outputs"]
+    )
+
+    bare = _scan_records(payment, _wrapped_tweak_data(payment, wrappers=[]), recipient)
+    assert len(bare) == payment["negative_controls"]["detections_without_wrapper_list"]
+    assert all(r["wrapper"] is None for r in bare)
+
+
+def test_asset_description():
+    """The printed asset of a record: XCH, a CAT, or a revocable CAT."""
+    asset = "a031232e72df4aa270c253a530b9b0d782d46ac7b5dad63c2aa37690bbb37f6d"
+    hidden = "e5380d52cb3751ed5b07ceb5dc8eaf48335196e6e2847159c77354fad8372c3e"
+    assert shared.asset_description(None) == "XCH"
+    assert shared.asset_description({"asset_id": asset, "hidden_puzzle_hash": None}) == (
+        "CAT " + asset
+    )
+    assert shared.asset_description({"asset_id": asset, "hidden_puzzle_hash": hidden}) == (
+        "revocable CAT " + asset + " (hidden puzzle hash " + hidden + ")"
+    )
 
 
 def test_vector_6_omitted_k0_output_hides_k1():

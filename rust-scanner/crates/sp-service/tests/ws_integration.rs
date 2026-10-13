@@ -6,11 +6,12 @@ use tokio::sync::broadcast;
 use tokio::time::{timeout, Duration};
 use tokio_tungstenite::tungstenite::Message;
 
+use sp_common::Wrapper;
 use sp_service::config::{Network, ServiceConfig};
-use sp_service::grouping::GroupedBlock;
+use sp_service::grouping::{GroupedBlock, SpendGroup};
 use sp_service::tweak_index::TweakIndex;
 use sp_service::types::OutputCoin;
-use sp_service::ws::messages::ServerMessage;
+use sp_service::ws::messages::{ServerMessage, WrapperInfo};
 use sp_service::ws::{create_router, AppState};
 
 /// Start a test server with an in-memory TweakIndex populated with test data.
@@ -33,6 +34,7 @@ async fn setup_test_server() -> (
             amount: 1_000_000,
             parent_coin_id: [0xCC; 32].into(),
         }],
+        ..Default::default()
     };
     index.store_block(&block_100).unwrap();
 
@@ -47,6 +49,7 @@ async fn setup_test_server() -> (
             amount: 500_000,
             parent_coin_id: [0xFF; 32].into(),
         }],
+        ..Default::default()
     };
     index.store_block(&block_101).unwrap();
 
@@ -218,6 +221,51 @@ async fn test_get_chain_info() {
     ws.close(None).await.ok();
 }
 
+/// GetBlock of a block with CAT spends serves its wrapper list, in stored
+/// order, hex-encoded, with a null hidden puzzle hash for a plain CAT.
+#[tokio::test]
+async fn test_get_block_serves_wrapper_list() {
+    let (addr, state, _tx) = setup_test_server().await;
+    {
+        let mut index = state.tweak_index.lock().unwrap();
+        index
+            .store_block(&GroupedBlock {
+                height: 103,
+                header_hash: [3u8; 32].into(),
+                wrappers: vec![
+                    Wrapper::cat([0x5a; 32]),
+                    Wrapper::revocable([0x5a; 32], [0x6b; 32]),
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let mut ws = connect_client(addr).await;
+
+    ws.send(Message::Text(r#"{"type":"get_block","height":103}"#.into()))
+        .await
+        .unwrap();
+    let resp = read_message(&mut ws).await;
+    assert_eq!(resp["type"], "block_data");
+    assert_eq!(resp["height"], 103);
+    assert_eq!(
+        resp["wrappers"],
+        serde_json::json!([
+            {"asset_id": "5a".repeat(32), "hidden_puzzle_hash": null},
+            {"asset_id": "5a".repeat(32), "hidden_puzzle_hash": "6b".repeat(32)},
+        ])
+    );
+
+    // A block with no CAT spend carries the key with an empty list.
+    ws.send(Message::Text(r#"{"type":"get_block","height":100}"#.into()))
+        .await
+        .unwrap();
+    let resp = read_message(&mut ws).await;
+    assert_eq!(resp["wrappers"], serde_json::json!([]));
+
+    ws.close(None).await.ok();
+}
+
 /// Subscribe receives initial chain_info then pushed BlockData.
 #[tokio::test]
 async fn test_subscribe_push() {
@@ -242,6 +290,7 @@ async fn test_subscribe_push() {
             height: 102,
             tweaks: vec!["aabb".to_string()],
             outputs: vec![],
+            wrappers: vec![],
         })
         .unwrap();
 
@@ -368,6 +417,95 @@ async fn test_get_block_range_utxo_fallback() {
     let mut heights = vec![h1, h2];
     heights.sort();
     assert_eq!(heights, vec![100, 101]);
+
+    // The fallback serves the wrapper list too: the key is present, empty for
+    // these XCH-only blocks.
+    assert_eq!(resp1["wrappers"], serde_json::json!([]));
+    assert_eq!(resp2["wrappers"], serde_json::json!([]));
+
+    ws.close(None).await.ok();
+}
+
+/// Every block served carries the tweak points, outputs and wrapper list of
+/// its own height, and a block with no CAT spend carries `"wrappers": []`
+/// (the key present). Covers GetBlockRange and the UTXO-aware range without a
+/// node DB.
+#[tokio::test]
+async fn test_every_served_block_carries_its_own_wrapper_list() {
+    let (addr, state, _tx) = setup_test_server().await;
+
+    let tweak = |seed: u8| chia_bls::SecretKey::from_seed(&[seed; 32]).public_key();
+    let cat_block = |height: u32, wrappers: Vec<Wrapper>| GroupedBlock {
+        height,
+        header_hash: [height as u8; 32].into(),
+        groups: vec![SpendGroup {
+            spend_indices: vec![0],
+            a_sum: tweak(height as u8),
+            tweak_point: Some(tweak(height as u8)),
+            coin_ids: vec![[height as u8; 32].into()],
+            ..Default::default()
+        }],
+        outputs: vec![OutputCoin {
+            puzzle_hash: [0x40 + height as u8; 32].into(),
+            coin_id: [0x80 + height as u8; 32].into(),
+            amount: u64::from(height),
+            parent_coin_id: [height as u8; 32].into(),
+        }],
+        wrappers,
+    };
+    let list_103 = vec![Wrapper::cat([0x31; 32])];
+    let list_104 = vec![
+        Wrapper::cat([0x41; 32]),
+        Wrapper::revocable([0x41; 32], [0x42; 32]),
+        Wrapper::cat([0x43; 32]),
+    ];
+    {
+        let mut index = state.tweak_index.lock().unwrap();
+        index.store_block(&cat_block(103, list_103.clone())).unwrap();
+        index.store_block(&cat_block(104, list_104.clone())).unwrap();
+    }
+    let json_list = |list: &[Wrapper]| -> serde_json::Value {
+        serde_json::to_value(list.iter().map(WrapperInfo::from).collect::<Vec<_>>()).unwrap()
+    };
+    let expected = |height: u64| -> (serde_json::Value, serde_json::Value, serde_json::Value) {
+        match height {
+            100 => (serde_json::json!([]), serde_json::json!([]), serde_json::json!("bb".repeat(32))),
+            101 => (serde_json::json!([]), serde_json::json!([]), serde_json::json!("ee".repeat(32))),
+            103 | 104 => {
+                let h = height as u8;
+                (
+                    json_list(if height == 103 { &list_103 } else { &list_104 }),
+                    serde_json::json!([hex::encode(tweak(h).to_bytes())]),
+                    serde_json::json!(hex::encode([0x80 + h; 32])),
+                )
+            }
+            other => panic!("height {other} is not indexed"),
+        }
+    };
+
+    let mut ws = connect_client(addr).await;
+    for request in ["get_block_range", "get_block_range_utxo"] {
+        ws.send(Message::Text(
+            format!(r#"{{"type":"{request}","start":100,"end":104}}"#).into(),
+        ))
+        .await
+        .unwrap();
+        let mut heights = Vec::new();
+        for _ in 0..4 {
+            let resp = read_message(&mut ws).await;
+            assert_eq!(resp["type"], "block_data", "{request}");
+            let height = resp["height"].as_u64().unwrap();
+            let obj = resp.as_object().unwrap();
+            assert!(obj.contains_key("wrappers"), "{request} {height}: wrappers key present");
+            let (wrappers, tweaks, coin_id) = expected(height);
+            assert_eq!(resp["wrappers"], wrappers, "{request} {height}: wrapper list");
+            assert_eq!(resp["tweaks"], tweaks, "{request} {height}: tweak points");
+            assert_eq!(resp["outputs"][0]["coin_id"], coin_id, "{request} {height}: outputs");
+            assert_eq!(resp["outputs"].as_array().unwrap().len(), 1);
+            heights.push(height);
+        }
+        assert_eq!(heights, vec![100, 101, 103, 104], "{request}");
+    }
 
     ws.close(None).await.ok();
 }

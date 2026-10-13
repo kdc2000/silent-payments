@@ -230,8 +230,13 @@ def test_sole_sdk_importer():
     """Only `sdk_adapter.py` may import chia_wallet_sdk at the repo ROOT. Root
     scripts live at repo root (non-recursive glob); the suite under tests/ imports
     the SDK too, so tests/ is NOT scanned.
+
+    scripts/*.py is covered too (non-recursive). The reference runner
+    scripts/ref_scan_runner.py imports chia_rs and the CHIP-0057 reference's
+    modules in its own isolated interpreter; that is allowed (it imports no
+    chia_wallet_sdk), and so is scripts/node_cost.py in the chia venv.
     """
-    root_pys = list(REPO.glob("*.py"))  # non-recursive: repo root only
+    root_pys = list(REPO.glob("*.py")) + list(REPO.glob("scripts/*.py"))  # non-recursive
     offenders = [
         p.name
         for p in root_pys
@@ -256,11 +261,13 @@ def test_coinset_consolidated():
 def test_no_direct_coinset_in_root_scripts():
     """Static check: NO root script invokes coinset directly — all calls
     route through coinset.py. Scans repo-root *.py excluding coinset.py for the
-    direct `subprocess.run([... "coinset" ...])` pattern.
+    direct `subprocess.run([... "coinset" ...])` pattern. scripts/*.py is
+    covered too: the scripts start only the reference runner and
+    the cost runner as subprocesses, never coinset.
     """
     offenders = [
         p.name
-        for p in REPO.glob("*.py")
+        for p in list(REPO.glob("*.py")) + list(REPO.glob("scripts/*.py"))
         if p.name != "coinset.py"
         and re.search(r'subprocess\.run\(\s*\[[^\]]*"coinset"', p.read_text())
     ]
