@@ -187,7 +187,12 @@ def load_scan_keys(
 # --- Standard puzzle functions ---
 
 def _encode_atom(atom: bytes) -> bytes:
-    """Encode a byte string as a CLVM atom with length prefix."""
+    """Encode a byte string as a CLVM atom with length prefix.
+
+    The size prefix takes one to five bytes, as in clvm's serializer, so every
+    atom the format allows (fewer than 0x400000000 bytes) is encoded; an atom
+    of 8,192 bytes or more is valid on chain and must not stop the block path.
+    """
     if len(atom) == 0:
         return b'\x80'
     if len(atom) == 1 and atom[0] <= 0x7f:
@@ -197,6 +202,15 @@ def _encode_atom(atom: bytes) -> bytes:
         return bytes([0x80 | size]) + atom
     if size < 0x2000:
         return bytes([0xc0 | (size >> 8), size & 0xff]) + atom
+    if size < 0x100000:
+        return bytes([0xe0 | (size >> 16), (size >> 8) & 0xff, size & 0xff]) + atom
+    if size < 0x8000000:
+        return bytes([0xf0 | (size >> 24), (size >> 16) & 0xff, (size >> 8) & 0xff, size & 0xff]) + atom
+    if size < 0x400000000:
+        return (
+            bytes([0xf8 | (size >> 32), (size >> 24) & 0xff, (size >> 16) & 0xff, (size >> 8) & 0xff, size & 0xff])
+            + atom
+        )
     raise ValueError(f"Atom too large: {size}")
 
 
