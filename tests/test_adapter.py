@@ -347,3 +347,16 @@ def test_send_and_spend_broadcast_only_behind_the_broadcast_flag():
     send_source = (REPO / "send_payment.py").read_text()
     assert 'selected[0]["amount"] - args.fee' not in send_source
     assert "if args.amount is None:" in send_source
+
+
+def test_certificate_verification_is_disabled_nowhere_but_the_pinned_sage_session():
+    """No root script switches TLS verification off or silences its warnings;
+    sage_rpc.py does the former for its one pinned session (tests/test_sage_rpc.py)."""
+    offenders = [
+        p.name
+        for p in list(REPO.glob("*.py")) + list(REPO.glob("scripts/*.py"))
+        if p.name != "sage_rpc.py"
+        and re.search(r"verify\s*=\s*False|disable_warnings", p.read_text())
+    ]
+    assert offenders == [], offenders
+    assert "disable_warnings" not in (REPO / "sage_rpc.py").read_text()

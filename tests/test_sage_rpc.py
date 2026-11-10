@@ -244,3 +244,121 @@ class TestSendPaymentSpendBundle:
         assert change == 599900
         # Delegated puzzle should serialize without error
         assert len(bytes(delegated_puzzle)) > 0
+
+
+# --------------------------------------------------------------------------
+# Server authentication: the pinned wallet certificate (real TLS on loopback)
+# --------------------------------------------------------------------------
+
+import http.server
+import json as _json
+import shutil
+import ssl
+import subprocess
+import threading
+import warnings
+
+import sage_rpc
+
+
+def _make_cert(directory, name):
+    """A throwaway self-signed certificate + key (like Sage's: for chia.net, not
+    for 127.0.0.1) -> (cert path, key path)."""
+    cert, key = directory / f"{name}.crt", directory / f"{name}.key"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+         "-subj", "/CN=Chia", "-addext", "subjectAltName=DNS:chia.net",
+         "-keyout", str(key), "-out", str(cert)],
+        check=True, capture_output=True,
+    )
+    return str(cert), str(key)
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        body = _json.dumps({"endpoint": self.path}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        pass
+
+
+@pytest.fixture
+def tls_server():
+    """Start loopback HTTPS servers; each requires a client certificate equal to
+    its own (as Sage does). Yields ``start(cert, key) -> url``."""
+    servers = []
+
+    def start(cert, key):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.load_verify_locations(cert)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        return f"https://127.0.0.1:{server.server_address[1]}"
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+needs_openssl = pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl CLI not installed")
+
+
+@needs_openssl
+class TestSageServerPinning:
+    def test_server_presenting_the_wallet_certificate_is_accepted_without_warnings(self, tmp_path, tls_server):
+        """The server presents the same certificate the client holds: the call
+        succeeds, and urllib3 raises no InsecureRequestWarning (a pinned
+        connection counts as verified), so no warning filter is needed."""
+        cert, key = _make_cert(tmp_path, "wallet")
+        sage = SageRPC(url=tls_server(cert, key), cert_path=cert, key_path=key)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert sage.get_keys() == {"endpoint": "/get_keys"}
+            assert sage.get_sync_status() == {"endpoint": "/get_sync_status"}
+
+    def test_server_presenting_another_certificate_is_refused(self, tmp_path, tls_server):
+        """A server on the Sage port with a different certificate (anything but
+        the Sage instance that owns wallet.key) is refused during the handshake:
+        no request, and so no fingerprint login or spend bundle, reaches it."""
+        cert, key = _make_cert(tmp_path, "wallet")
+        other_cert, other_key = _make_cert(tmp_path, "other")
+        sage = SageRPC(url=tls_server(other_cert, other_key), cert_path=cert, key_path=key)
+        with pytest.raises(requests.exceptions.SSLError, match="[Ff]ingerprint"):
+            sage.get_keys()
+
+    def test_missing_certificate_is_an_error_not_an_unpinned_connection(self, tmp_path, tls_server):
+        cert, key = _make_cert(tmp_path, "wallet")
+        sage = SageRPC(url=tls_server(cert, key), cert_path=str(tmp_path / "absent.crt"), key_path=key)
+        with pytest.raises(OSError):
+            sage.get_keys()
+
+    def test_certificate_fingerprint_reads_the_first_pem_certificate(self, tmp_path):
+        cert, _key = _make_cert(tmp_path, "wallet")
+        der = ssl.PEM_cert_to_DER_cert(open(cert).read())
+        import hashlib
+        assert sage_rpc.certificate_fingerprint(cert) == hashlib.sha256(der).hexdigest()
+        empty = tmp_path / "empty.crt"
+        empty.write_text("not a certificate\n")
+        with pytest.raises(ValueError):
+            sage_rpc.certificate_fingerprint(str(empty))
+
+
+def test_sage_rpc_installs_no_global_warning_filter():
+    """sage_rpc.py does not silence urllib3 warnings for the whole process, and
+    certificate verification is switched off in exactly one place."""
+    import inspect
+    source = inspect.getsource(sage_rpc)
+    assert "disable_warnings" not in source
+    assert source.count("self.session.verify = False") == 1
+    assert "assert_fingerprint" in source
