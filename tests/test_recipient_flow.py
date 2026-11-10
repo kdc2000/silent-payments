@@ -826,6 +826,79 @@ def test_scanner_script_prints_the_network_and_checks_a_named_node(capsys):
 
 
 # --------------------------------------------------------------------------
+# secrets on the command line: accepted, with a warning; files do not warn
+# --------------------------------------------------------------------------
+
+ARGV_WARNING = "was passed on the command line"
+
+
+def test_scanner_scan_key_on_argv_warns_and_a_scan_key_file_does_not(tmp_path, capsys):
+    sim = sdk.Simulator()
+    keys = sdk_adapter.keys_from_mnemonic(RECIPIENT)
+    height, record = _paid_coin(sim, keys)
+    scan_sk_hex = keys.scan_sk().to_bytes().hex()
+    base = ["-s", str(height), "-e", str(height), "--confirmations", "0",
+            "--spend-key", keys.spend_pk().to_bytes().hex()]
+    no_prompt = mock.patch.object(scanner, "load_mnemonic", side_effect=AssertionError("no mnemonic"))
+
+    with no_prompt:
+        _run_main(scanner, base + ["--scan-key", scan_sk_hex], sim)
+    out, err = capsys.readouterr()
+    assert f"Coin ID:      {record['coin_id']}" in out
+    assert "WARNING: the scan secret key " + ARGV_WARNING in err and "--scan-key-file FILE" in err
+    assert scan_sk_hex not in out and scan_sk_hex not in err
+
+    key_file = tmp_path / "scan.key"
+    key_file.write_text("0x" + scan_sk_hex + "\n")
+    with no_prompt:
+        _run_main(scanner, base + ["--scan-key-file", str(key_file)], sim)
+    out, err = capsys.readouterr()
+    assert f"Coin ID:      {record['coin_id']}" in out
+    assert ARGV_WARNING not in err
+    assert scan_sk_hex not in out and scan_sk_hex not in err
+
+
+@pytest.mark.parametrize("script", ["scan_coin", "spend_coin", "scanner", "generate_address", "send_payment"])
+def test_mnemonic_words_on_argv_warn_and_a_keyfile_does_not(script, tmp_path, capsys):
+    """Every script still takes the mnemonic as words on the command line, with a
+    warning on stderr; -f FILE gives the same result without the warning."""
+    import generate_address
+
+    sim = sdk.Simulator()
+    keys = sdk_adapter.keys_from_mnemonic(RECIPIENT)
+    height, record = _paid_coin(sim, keys)
+    keyfile = tmp_path / "keyfile.txt"
+    sender_keyfile = tmp_path / "sender.txt"
+    keyfile.write_text(RECIPIENT + "\n")
+    sender_keyfile.write_text(SENDER + "\n")
+    address = sdk_adapter.encode_silent_payment_address(keys)
+    # (the sender's wallet index 0 holds one coin: the change of the payment above)
+
+    # (module, arguments before the mnemonic, arguments after it, mnemonic, its file)
+    module, before, after, words, words_file = {
+        "scan_coin": (scan_coin, [record["coin_id"]], [], RECIPIENT, keyfile),
+        "spend_coin": (spend_coin, [record["coin_id"]], [], RECIPIENT, keyfile),
+        # scanner.py takes the address as its first positional argument.
+        "scanner": (scanner, ["-s", str(height), "-e", str(height), "--confirmations", "0", address],
+                    [], RECIPIENT, keyfile),
+        "generate_address": (generate_address, [], [], RECIPIENT, keyfile),
+        "send_payment": (send_payment, [address], ["--amount", "1000"], SENDER, sender_keyfile),
+    }[script]
+
+    pushed = []
+    _run_main(module, before + words.split() + after, sim, pushed)
+    out_words, err = capsys.readouterr()
+    assert "WARNING: the mnemonic " + ARGV_WARNING in err
+    assert "-f FILE or the interactive prompt" in err
+
+    _run_main(module, before + ["-f", str(words_file)] + after, sim, pushed)
+    out_file, err = capsys.readouterr()
+    assert ARGV_WARNING not in err
+    assert out_file == out_words
+    assert pushed == []  # send_payment.py / spend_coin.py: dry runs
+
+
+# --------------------------------------------------------------------------
 # send_payment.py: --amount required, dry run by default, --broadcast sends
 # --------------------------------------------------------------------------
 

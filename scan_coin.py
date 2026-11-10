@@ -27,7 +27,7 @@ NON-aggregated sender key. Multi-input / block-range detection is scanner.py.
 
 Usage:
     python scan_coin.py <coin_id_hex> -f keyfile.txt
-    python scan_coin.py <coin_id_hex> [recipient_mnemonic]
+    python scan_coin.py <coin_id_hex>                 # interactive prompt
     python scan_coin.py <coin_id_hex> -f keyfile.txt --legacy-keys
 """
 
@@ -42,7 +42,12 @@ import coinset
 
 parser = argparse.ArgumentParser(description="Check if a coin belongs to a silent payment recipient")
 parser.add_argument("coin_id", help="Coin ID hex to check")
-parser.add_argument("mnemonic_words", nargs="*", help="Recipient mnemonic words")
+parser.add_argument(
+    "mnemonic_words",
+    nargs="*",
+    help="Recipient mnemonic words on the command line (visible in the process "
+    "list and shell history; prefer -f FILE or the prompt)",
+)
 parser.add_argument("-f", "--mnemonic-file", help="File containing recipient mnemonic")
 parser.add_argument(
     "--legacy-keys",
@@ -69,6 +74,7 @@ def main():
     if args.mnemonic_file:
         mnemonic = load_mnemonic(["-f", args.mnemonic_file], prompt="Enter recipient mnemonic: ")
     elif args.mnemonic_words:
+        shared.warn_secret_on_argv("the mnemonic", "-f FILE or the interactive prompt")
         mnemonic = " ".join(args.mnemonic_words)
     else:
         mnemonic = load_mnemonic([], prompt="Enter recipient mnemonic: ")

@@ -19,19 +19,27 @@ spend_coin.py. That flag never applies to a new address.)
 
 Usage:
     python generate_address.py -f keyfile.txt
-    python generate_address.py "your twenty four word mnemonic ..."
     python generate_address.py                # interactive prompt
     python generate_address.py --sage
     python generate_address.py --sage --fingerprint 123
+
+(The mnemonic words can still be given on the command line; that prints a
+warning, because arguments are visible in the process list and shell history.)
 """
 
 import sys
 import argparse
 import sdk_adapter
+import shared
 from shared import load_mnemonic   # mnemonic I/O glue (NOT crypto)
 
 parser = argparse.ArgumentParser(description="Generate a silent payment address")
-parser.add_argument("mnemonic_words", nargs="*", help="Mnemonic words")
+parser.add_argument(
+    "mnemonic_words",
+    nargs="*",
+    help="Mnemonic words on the command line (visible in the process list and "
+    "shell history; prefer -f FILE or the prompt)",
+)
 parser.add_argument("-f", "--mnemonic-file", help="File containing mnemonic")
 parser.add_argument("--sage", action="store_true", help="Derive address from Sage wallet data")
 parser.add_argument("--sage-url", help="Sage RPC URL")
@@ -114,6 +122,7 @@ def main():
         if args.mnemonic_file:
             mnemonic = load_mnemonic(["-f", args.mnemonic_file], prompt="Enter recipient mnemonic: ")
         elif args.mnemonic_words:
+            shared.warn_secret_on_argv("the mnemonic", "-f FILE or the interactive prompt")
             mnemonic = " ".join(args.mnemonic_words)
         else:
             mnemonic = load_mnemonic([], prompt="Enter recipient mnemonic: ")
