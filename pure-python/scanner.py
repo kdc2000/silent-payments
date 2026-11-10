@@ -196,6 +196,31 @@ def asserted_concurrent_spends(coin_spend: CoinSpend) -> list[bytes]:
     return asserted
 
 
+def concurrent_spend_edges(coin_spends: list[CoinSpend]) -> list[tuple[bytes, bytes]]:
+    """The edges of a block's concurrent-spend graph ("Inputs for Shared
+    Secret Derivation"), as distinct (asserting coin ID, asserted coin ID)
+    pairs.
+
+    There is an edge X -> Y when eligible spend X outputs
+    ASSERT_CONCURRENT_SPEND naming eligible spend Y. Conditions output by
+    spends that are not eligible, and conditions naming a coin that is not an
+    eligible spend in this block, add no edge. The edges come in the block
+    order of X and, for one X, in the order X outputs its conditions.
+    """
+    eligible = find_eligible_spends(coin_spends)
+    vertices = {bytes(coin_spend.coin.name()) for coin_spend, _ in eligible}
+    edges: list[tuple[bytes, bytes]] = []
+    seen: set[tuple[bytes, bytes]] = set()
+    for coin_spend, _ in eligible:
+        coin_id = bytes(coin_spend.coin.name())
+        for asserted_coin_id in asserted_concurrent_spends(coin_spend):
+            edge = (coin_id, asserted_coin_id)
+            if asserted_coin_id in vertices and edge not in seen:
+                seen.add(edge)
+                edges.append(edge)
+    return edges
+
+
 def form_spend_groups(coin_spends: list[CoinSpend]) -> list[list[tuple[CoinSpend, G1Element]]]:
     """All spend groups of a block.
 
@@ -203,7 +228,8 @@ def form_spend_groups(coin_spends: list[CoinSpend]) -> list[list[tuple[CoinSpend
     then every multi-input group (Pass 2): the strongly connected components
     of size two or more of the concurrent-spend graph. The vertices of that
     graph are the eligible spends only; there is an edge X -> Y when eligible
-    spend X outputs ASSERT_CONCURRENT_SPEND naming eligible spend Y.
+    spend X outputs ASSERT_CONCURRENT_SPEND naming eligible spend Y
+    (concurrent_spend_edges).
 
     Strongly connected components (not weakly connected ones) keep a third
     party out: a spend that asserts a group member's coin ID without being
@@ -218,13 +244,8 @@ def form_spend_groups(coin_spends: list[CoinSpend]) -> list[list[tuple[CoinSpend
     graph: dict[bytes, list[bytes]] = {
         bytes(coin_spend.coin.name()): [] for coin_spend, _ in eligible
     }
-    for coin_spend, _ in eligible:
-        coin_id = bytes(coin_spend.coin.name())
-        for asserted_coin_id in asserted_concurrent_spends(coin_spend):
-            # A condition naming a coin that is not an eligible spend in this
-            # block adds no edge.
-            if asserted_coin_id in graph:
-                graph[coin_id].append(asserted_coin_id)
+    for coin_id, asserted_coin_id in concurrent_spend_edges(coin_spends):
+        graph[coin_id].append(asserted_coin_id)
 
     for scc in tarjan_scc(graph):
         if len(scc) < 2:
