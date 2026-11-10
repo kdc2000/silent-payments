@@ -121,8 +121,17 @@ python -m pytest
 
 ## Freshness gate (what `tests/conftest.py` asserts, and why)
 
-A session-scoped, `autouse` fixture stops the **entire** top-level suite before any
-test runs unless all three hold:
+When `chia_wallet_sdk` cannot be imported at all, the top-level suite does not
+run: every test module is reported as skipped, with a message that points here,
+and nothing is reported as passed. Setting `SP_REQUIRE_SDK_WHEEL=1` turns that
+into a failure, which is what you want right after building the wheel:
+
+```bash
+SP_REQUIRE_SDK_WHEEL=1 python -m pytest
+```
+
+When a `chia_wallet_sdk` is importable, a session-scoped, `autouse` fixture stops
+the **entire** top-level suite before any test runs unless all three hold:
 
 1. `chia_wallet_sdk.__file__` is under the active virtualenv (`sys.prefix`).
 2. The running interpreter (`sys.executable`) is in the active virtualenv.

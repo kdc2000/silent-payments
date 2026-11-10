@@ -21,14 +21,62 @@ see BUILD.md.)
 
 This gate is deliberately cheap: it does NOT trigger a rebuild. On a no-rebuild
 test run, assertion (3) still catches a stale .so via the embedded version hash.
+
+No wheel at all is a different case from a wrong wheel. When `chia_wallet_sdk`
+cannot be imported, every test module is reported as SKIPPED, with a message
+that names BUILD.md, and nothing is imported from it (the test modules import
+the SDK through `sdk_adapter`). Nothing is reported as passed. Set
+`SP_REQUIRE_SDK_WHEEL=1` to make a missing wheel a failure instead, for example
+right after building it.
 """
 
+import os
 import sys
 import importlib.metadata
 from pathlib import Path
 
 import pytest
-import chia_wallet_sdk
+
+try:
+    import chia_wallet_sdk
+except ImportError:
+    chia_wallet_sdk = None
+
+WHEEL_MISSING = (
+    "the chia_wallet_sdk wheel is not installed in this environment, so the SDK "
+    "example tests were skipped, not run. Build the pinned wheel as described in "
+    "BUILD.md. (pure-python/ and rust-scanner/ have their own tests and do not "
+    "need it.)"
+)
+
+
+class _SkippedItem(pytest.Item):
+    """Stands in for a test module that cannot be imported without the wheel."""
+
+    def runtest(self):
+        pytest.skip(WHEEL_MISSING)
+
+    def reportinfo(self):
+        return self.path, None, f"{self.path.name} (chia_wallet_sdk wheel not installed)"
+
+
+class _ModuleWithoutWheel(pytest.Module):
+    def collect(self):
+        yield _SkippedItem.from_parent(self, name="chia_wallet_sdk_wheel_not_installed")
+
+
+def pytest_pycollect_makemodule(module_path, parent):
+    """Without the wheel, collect one skipped item per test module instead of
+    importing the module."""
+    if chia_wallet_sdk is None and os.environ.get("SP_REQUIRE_SDK_WHEEL") != "1":
+        return _ModuleWithoutWheel.from_parent(parent, path=module_path)
+    return None
+
+
+def pytest_report_header(config):
+    if chia_wallet_sdk is None:
+        return "SDK example tests: " + WHEEL_MISSING
+    return None
 
 # The active virtual environment (whatever interpreter is running the suite).
 VENV = Path(sys.prefix).resolve()
@@ -67,6 +115,16 @@ def _wheel_commit() -> str:
 @pytest.fixture(scope="session", autouse=True)
 def _freshness_gate():
     """Hard-fail the entire suite unless the wheel is fresh and venv-contained."""
+    if chia_wallet_sdk is None:
+        if os.environ.get("SP_REQUIRE_SDK_WHEEL") == "1":
+            pytest.exit(
+                "FRESHNESS GATE: chia_wallet_sdk is not installed and "
+                "SP_REQUIRE_SDK_WHEEL=1 is set. Build the wheel: see BUILD.md.",
+                returncode=1,
+            )
+        yield  # every module is collected as one skipped item (see above)
+        return
+
     wheel_file = Path(chia_wallet_sdk.__file__).resolve()
     if VENV not in wheel_file.parents:
         pytest.exit(
