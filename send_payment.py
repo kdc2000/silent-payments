@@ -17,16 +17,26 @@ SDK aggregates the synthetic secret keys internally for the ECDH and binds all
 inputs with the cyclic opcode-64 ASSERT_CONCURRENT_SPEND condition, which is what
 a scanner groups on (CHIP-0057 "Scanning a Block", Pass 2).
 
-Broadcast: the built wire dict is pushed via ``coinset push_tx`` by default, or
-via the Sage RPC (``--sage``). Both consume the SAME wire dict (the adapter's
-``sdk_bundle_to_wire_dict`` output). On-chain confirmation is verified manually
-(your own mnemonic + live testnet11).
+Nothing is sent unless asked twice over. ``--amount`` is required: without it
+the script shows the coin it would spend and exits 1 without building anything
+(it never falls back to sending the whole coin). With ``--amount`` the default is
+a DRY RUN: the transaction is built and signed, its inputs, outputs, fee and
+change are printed, and the script stops. Only ``--broadcast`` pushes it.
+
+Broadcast (``--broadcast``): the built wire dict is pushed via ``coinset
+push_tx``, or via the Sage RPC with ``--sage``. Both consume the SAME wire dict
+(the adapter's ``sdk_bundle_to_wire_dict`` output). On-chain confirmation is
+verified manually (your own mnemonic + live testnet11).
+
+The mnemonic comes from ``-f FILE`` or the interactive prompt. Words on the
+command line still work but print a warning (they are visible in the process
+list and shell history).
 
 Usage:
-    python send_payment.py <silent_payment_address> -f keyfile.txt
-    python send_payment.py <silent_payment_address> [sender_mnemonic]
-    python send_payment.py <silent_payment_address> --sage --amount 1000
-    python send_payment.py <silent_payment_address> --sage --amount 1000 --fee 50
+    python send_payment.py <silent_payment_address> -f keyfile.txt --amount 1000              # dry run
+    python send_payment.py <silent_payment_address> -f keyfile.txt --amount 1000 --fee 50 --broadcast
+    python send_payment.py <silent_payment_address> --amount 1000                             # prompts
+    python send_payment.py <silent_payment_address> --sage --amount 1000 --fee 50 --broadcast
 """
 
 import sys
@@ -39,6 +49,16 @@ from shared import (
     puzzle_hash_to_address,
     load_mnemonic,
     compute_coin_id,
+    warn_secret_on_argv,
+)
+
+ZERO_FEE_WARNING = (
+    "WARNING: the fee is 0 mojos. A transaction without a fee can wait in the "
+    "mempool and is the first to be dropped when the mempool is full. Set --fee N."
+)
+DRY_RUN_NOTICE = (
+    "DRY RUN: the transaction was built and signed but NOT broadcast. "
+    "Re-run with --broadcast to send it."
 )
 
 
@@ -58,13 +78,14 @@ def build_coin_spend_conditions(
     chia-wallet-sdk ``Relation::AssertConcurrent`` byte-for-byte: for N input
     coins, every coin emits exactly one ``[64, predecessor_coin_id]`` with
     coin 0 wrapping to coin N-1. See CHIP-0057 "Scanning a Block" (Pass 2 groups
-    the spends of such a cycle).
+    the spends of such a cycle) and RESEARCH.md Pattern 4.
 
-    This helper is intentionally pure (no I/O, no subprocess) so the emission can
-    be unit-tested without mocking Sage RPC. The SDK owns this binding on the live
+    This helper is intentionally pure (no I/O, no subprocess) so the
+    emission can be unit-tested without mocking Sage RPC; see
+    tests/test_send_payment.py. The SDK now owns this binding on the live
     build path (``sdk_adapter.build_silent_payment_send`` ->
-    ``Relation.AssertConcurrent``); this helper is retained as a topology
-    reference the scanner round-trip tests pin against.
+    ``Relation.AssertConcurrent``); this helper is retained as the topology
+    oracle the scanner round-trip tests pin against (KEEP through Phase 9).
     """
     N = len(sage_coins)
     conditions = list(primary_outputs) if coin_index == 0 else []
@@ -102,17 +123,36 @@ def select_coins(coin_infos: list, needed: int):
     return None
 
 
-parser = argparse.ArgumentParser(description="Derive one-time address for a silent payment")
+parser = argparse.ArgumentParser(
+    description="Build a silent payment (dry run by default; --broadcast sends it)",
+    epilog="Keep the mnemonic off the command line: use -f FILE or the prompt.",
+)
 parser.add_argument("address", help="Recipient silent payment address (tspxch1...)")
-parser.add_argument("mnemonic_words", nargs="*", help="Sender mnemonic words")
+parser.add_argument(
+    "mnemonic_words",
+    nargs="*",
+    help="Sender mnemonic words on the command line (visible in the process list "
+    "and shell history; prefer -f FILE or the prompt)",
+)
 parser.add_argument("-f", "--mnemonic-file", help="File containing sender mnemonic")
 parser.add_argument("--sage", action="store_true", help="Use Sage wallet RPC for sender key and coins")
 parser.add_argument("--sage-url", help="Sage RPC URL (default: https://127.0.0.1:9257)")
 parser.add_argument("--sage-cert", help="Path to Sage TLS client certificate")
 parser.add_argument("--sage-key", help="Path to Sage TLS client key")
 parser.add_argument("--fingerprint", type=int, help="Sage wallet fingerprint (auto-detects if only one wallet)")
-parser.add_argument("--amount", type=int, help="Amount in mojos to send (required with --sage)")
+parser.add_argument(
+    "--amount",
+    type=int,
+    help="Amount in mojos to send. Required to build a payment: without it the "
+    "script shows the coin it would spend and exits without building anything",
+)
 parser.add_argument("--fee", type=int, default=0, help="Transaction fee in mojos (default: 0)")
+parser.add_argument(
+    "--broadcast",
+    action="store_true",
+    help="Broadcast the transaction. Without this flag the script is a dry run: "
+    "it builds and signs the transaction, prints the summary and stops",
+)
 
 
 def strip_0x(h: str) -> str:
@@ -122,6 +162,11 @@ def strip_0x(h: str) -> str:
 def main():
     args = parser.parse_args()
     sp_address = args.address
+
+    if args.amount is not None and args.amount <= 0:
+        parser.error("--amount must be a positive number of mojos")
+    if args.fee < 0:
+        parser.error("--fee must not be negative")
 
     # Validate the recipient address before any wallet or chain lookup. The SDK
     # decoder enforces the CHIP-0057 format (version, payload length, both keys
@@ -239,15 +284,21 @@ def main():
         if args.mnemonic_file:
             mnemonic = load_mnemonic(["-f", args.mnemonic_file], prompt="Enter sender mnemonic: ")
         elif args.mnemonic_words:
+            warn_secret_on_argv("the mnemonic", "-f FILE or the interactive prompt")
             mnemonic = " ".join(args.mnemonic_words)
         else:
             mnemonic = load_mnemonic([], prompt="Enter sender mnemonic: ")
 
         # Index-0 wallet puzzle hash (via the adapter, no send-crypto in-script).
         sender_puzzle_hash = sdk_adapter.wallet_puzzle_hash(mnemonic, 0)
-        recs = coinset.get_coin_records_by_puzzle_hash(
-            "0x" + sender_puzzle_hash.hex(), optional=True
-        ) or []
+        # A failed lookup is an error, not a wallet without coins.
+        try:
+            recs = coinset.get_coin_records_by_puzzle_hash(
+                "0x" + sender_puzzle_hash.hex(), optional=False
+            )
+        except RuntimeError as exc:
+            print(f"Coin lookup failed: {exc}", file=sys.stderr)
+            sys.exit(1)
         unspent = [cr for cr in recs if not cr.get("spent", False)]
 
         if len(unspent) == 1:
@@ -281,18 +332,24 @@ def main():
     print()
     print("=== Silent Payment ===")
 
-    # --sage requires --amount to broadcast; the mnemonic flow always resolved a
-    # single coin above and broadcasts via coinset.push_tx.
-    if args.sage and not args.amount:
-        print(f"Selected coin: {selected[0]['coin_id'].hex()} "
-              f"({selected[0]['amount']} mojos, index {selected[0]['derivation_index']})")
+    # --amount is required to build a payment, in both flows. Without it, show
+    # what would be spent and stop: nothing is built, signed or sent. (The
+    # mnemonic flow used to send the WHOLE coin minus the fee here.)
+    if args.amount is None:
+        ci = selected[0]
+        print(f"Recipient:   {sp_address}")
+        print(f"Would spend: coin {ci['coin_id'].hex()} "
+              f"({ci['amount']} mojos, index {ci['derivation_index']})")
+        print(f"Fee:         {args.fee} mojos")
         print()
-        print("Use --amount N to submit via Sage, or send manually to the recipient address.")
-        return
+        print("No --amount given: nothing was built and nothing was sent.")
+        print("Pass --amount N (mojos) for a dry run of the payment, and add "
+              "--broadcast to send it.")
+        sys.exit(1)
 
     # Resolve the send amount + fee and the insufficient-funds CHECK (the SDK
     # owns the actual change arithmetic; this is the display + guard only).
-    payment_amount = args.amount if args.amount else selected[0]["amount"] - args.fee
+    payment_amount = args.amount
     fee = args.fee
     total_value = sum(ci["amount"] for ci in selected)
     change_amount = total_value - payment_amount - fee
@@ -328,19 +385,38 @@ def main():
     onetime_puzzle_hash = sdk_adapter.recipient_one_time_puzzle_hash(coin_spends, change_ph)
     address = puzzle_hash_to_address(onetime_puzzle_hash)
 
+    print(f"Recipient:   {sp_address}")
     print(f"Send to:     {address}")
     print(f"Puzzle hash: {onetime_puzzle_hash.hex()}")
     if multi_input:
         print(f"Mode:        multi-input ({len(coin_ids)} coins)")
     print()
+    print(f"Inputs ({total_value} mojos):")
     for i, ci in enumerate(sage_coins):
         print(f"  Coin {i}: {ci['coin_id'].hex()} ({ci['amount']} mojos, "
               f"index {ci['derivation_index']})")
+    print("Outputs:")
+    print(f"  Payment: {payment_amount} mojos -> {address}")
+    if change_amount > 0:
+        print(f"  Change:  {change_amount} mojos -> {puzzle_hash_to_address(change_ph)} "
+              "(sender wallet index 0)")
+    else:
+        print("  Change:  none")
+    print(f"Fee:       {fee} mojos")
     print()
+    if fee == 0:
+        print(ZERO_FEE_WARNING, file=sys.stderr)
 
-    # Sign + broadcast the SAME wire dict via coinset.push_tx (default) or Sage.
+    # Sign. The signed bundle is never printed: anyone holding it could push it.
     bundle = sdk_adapter.build_signed_spend_bundle(coin_spends, synthetic_secret_keys)
     wire = sdk_adapter.sdk_bundle_to_wire_dict(bundle)
+
+    # Dry run unless --broadcast: stop here, nothing leaves this machine.
+    if not args.broadcast:
+        print(DRY_RUN_NOTICE)
+        return
+
+    # Broadcast the SAME wire dict via coinset.push_tx (default) or Sage.
     if args.sage:
         sage.submit_transaction(wire)
         via = "Sage"

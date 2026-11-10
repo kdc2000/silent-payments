@@ -825,6 +825,148 @@ def test_scanner_script_prints_the_network_and_checks_a_named_node(capsys):
     assert "could not ask the local full node (coinset --local) which network it serves" in capsys.readouterr().err
 
 
+# --------------------------------------------------------------------------
+# send_payment.py: --amount required, dry run by default, --broadcast sends
+# --------------------------------------------------------------------------
+
+def _sender_keyfile(tmp_path):
+    path = tmp_path / "sender.txt"
+    path.write_text(SENDER + "\n")
+    return ["-f", str(path)]
+
+
+def _unspent_amounts(sim, puzzle_hash):
+    return sorted(c.amount for c in sim.unspent_coins(puzzle_hash, False))
+
+
+def test_send_payment_without_amount_builds_nothing(tmp_path, capsys):
+    """No --amount: the script shows the coin it would spend, builds nothing,
+    pushes nothing and exits 1 — even with --broadcast. (It used to send the
+    whole coin minus the fee.)"""
+    sim = sdk.Simulator()
+    funded = _fund(sim, 0, 5_000)
+    address = sdk_adapter.encode_silent_payment_address(sdk_adapter.keys_from_mnemonic(RECIPIENT))
+
+    for extra in ([], ["--broadcast"], ["--fee", "10", "--broadcast"]):
+        pushed = []
+        with mock.patch.object(sdk_adapter, "build_silent_payment_send",
+                               side_effect=AssertionError("built without --amount")), \
+                mock.patch.object(sdk_adapter, "build_signed_spend_bundle",
+                                  side_effect=AssertionError("signed without --amount")):
+            with pytest.raises(SystemExit) as exc:
+                _run_main(send_payment, [address, *_sender_keyfile(tmp_path), *extra], sim, pushed)
+        out, _err = capsys.readouterr()
+        assert exc.value.code == 1
+        assert "Would spend: coin " in out and "(5000 mojos, index 0)" in out
+        assert "No --amount given: nothing was built and nothing was sent." in out
+        assert pushed == []
+    assert _unspent_amounts(sim, funded["puzzle_hash"]) == [5_000]
+
+
+def test_send_payment_is_a_dry_run_by_default(tmp_path, capsys):
+    """--amount without --broadcast: built, signed, summarized (inputs, outputs,
+    fee, change), not pushed. The signed bundle is not printed."""
+    sim = sdk.Simulator()
+    funded = _fund(sim, 0, 5_000)
+    keys = sdk_adapter.keys_from_mnemonic(RECIPIENT)
+    address = sdk_adapter.encode_silent_payment_address(keys)
+
+    pushed, bundles = [], []
+    real_sign = sdk_adapter.build_signed_spend_bundle
+
+    def signing(coin_spends, secret_keys):
+        bundles.append(real_sign(coin_spends, secret_keys))
+        return bundles[-1]
+
+    with mock.patch.object(sdk_adapter, "build_signed_spend_bundle", side_effect=signing):
+        _run_main(send_payment, [address, *_sender_keyfile(tmp_path), "--amount", "1200", "--fee", "30"], sim, pushed)
+    out, err = capsys.readouterr()
+
+    assert len(bundles) == 1
+    assert pushed == []
+    assert _unspent_amounts(sim, funded["puzzle_hash"]) == [5_000]
+    assert send_payment.DRY_RUN_NOTICE in out and "--broadcast" in send_payment.DRY_RUN_NOTICE
+    assert "Transaction submitted" not in out
+    assert "Inputs (5000 mojos):" in out and "(5000 mojos, index 0)" in out
+    assert "  Payment: 1200 mojos -> txch1" in out
+    change_address = shared.puzzle_hash_to_address(sdk_adapter.default_change_puzzle_hash(SENDER))
+    assert f"  Change:  3770 mojos -> {change_address} (sender wallet index 0)" in out
+    assert "Fee:       30 mojos" in out
+    assert send_payment.ZERO_FEE_WARNING not in err
+    signature_hex = sdk_adapter.sdk_bundle_to_wire_dict(bundles[0])["aggregated_signature"].removeprefix("0x")
+    assert len(signature_hex) == 192 and signature_hex not in out and signature_hex not in err
+
+
+def test_send_payment_broadcast_sends_the_summarized_payment(tmp_path, capsys):
+    """--broadcast pushes the bundle: the simulator accepts it, the recipient
+    detects exactly --amount, the change returns to the sender and the fee is
+    paid. A fee of 0 is allowed and warned about."""
+    sim = sdk.Simulator()
+    funded = _fund(sim, 0, 5_000)
+    keys = sdk_adapter.keys_from_mnemonic(RECIPIENT)
+    address = sdk_adapter.encode_silent_payment_address(keys)
+
+    pushed = []
+    height = sim.height()
+    _run_main(send_payment, [address, *_sender_keyfile(tmp_path), "--amount", "1200", "--fee", "30", "--broadcast"],
+              sim, pushed)
+    out, err = capsys.readouterr()
+
+    assert len(pushed) == 1
+    assert "Transaction submitted via coinset push_tx!" in out
+    assert send_payment.DRY_RUN_NOTICE not in out
+    assert send_payment.ZERO_FEE_WARNING not in err
+    detections = sdk_adapter.scan_from_tweaks(
+        keys.scan_sk(), keys.spend_pk(), _block_tweak_data(sim, height),
+        sdk_adapter.label_registry(keys.scan_sk(), []),
+    )
+    assert [d.amount for d in detections] == [1_200]
+    assert _unspent_amounts(sim, funded["puzzle_hash"]) == [3_770]  # 5000 - 1200 - 30
+
+    # Fee 0: allowed, with a warning on stderr (dry run and broadcast alike).
+    _run_main(send_payment, [address, *_sender_keyfile(tmp_path), "--amount", "70", "--broadcast"], sim, pushed)
+    out, err = capsys.readouterr()
+    assert len(pushed) == 2
+    assert "Fee:       0 mojos" in out
+    assert send_payment.ZERO_FEE_WARNING in err
+    assert _unspent_amounts(sim, funded["puzzle_hash"]) == [3_700]
+
+
+@pytest.mark.parametrize(
+    "extra, code",
+    [
+        (["--amount", "0"], 2),
+        (["--amount", "-5"], 2),
+        (["--amount", "100", "--fee", "-1"], 2),
+        (["--amount", "4990", "--fee", "11", "--broadcast"], 1),  # 5001 > 5000
+    ],
+    ids=["zero-amount", "negative-amount", "negative-fee", "insufficient-funds"],
+)
+def test_send_payment_rejects_bad_amounts(extra, code, tmp_path, capsys):
+    sim = sdk.Simulator()
+    _fund(sim, 0, 5_000)
+    address = sdk_adapter.encode_silent_payment_address(sdk_adapter.keys_from_mnemonic(RECIPIENT))
+    pushed = []
+    with pytest.raises(SystemExit) as exc:
+        _run_main(send_payment, [address, *_sender_keyfile(tmp_path), *extra], sim, pushed)
+    assert exc.value.code == code
+    assert pushed == []
+    capsys.readouterr()
+
+
+def test_send_payment_reports_a_failed_coin_lookup(tmp_path, capsys):
+    """A failed wallet coin lookup is reported as a failure, not as an empty wallet."""
+    sim = sdk.Simulator()
+    _fund(sim, 0, 5_000)
+    address = sdk_adapter.encode_silent_payment_address(sdk_adapter.keys_from_mnemonic(RECIPIENT))
+    dispatch = _failing(_coinset_backed_by(sim, []), "get_coin_records_by_puzzle_hash", None)
+    with pytest.raises(SystemExit) as exc:
+        _run_main_with(send_payment, [address, *_sender_keyfile(tmp_path), "--amount", "100"], dispatch)
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "Coin lookup failed" in err and "No unspent coins" not in err
+
+
 def test_legacy_flag_exists_only_on_the_three_recipient_scripts():
     """--legacy-keys is offered by scan_coin.py and spend_coin.py (module parsers)
     and scanner.py; generate_address.py and send_payment.py do not have it."""
