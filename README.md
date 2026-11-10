@@ -95,8 +95,9 @@ property.
 - **Not audited.** The reference implementation is written to be read, not to
   resist side channels: its scalar multiplication is a plain loop in Python.
 - **Tests and CI.** GitHub Actions runs the `pure-python/` tests (including
-  randomized property tests), regenerates the CHIP's test vectors and
-  compares them with the pinned file, and runs `cargo test` and `clippy` for
+  randomized property tests), regenerates the CHIP's test vectors and the
+  block-level vectors and compares them with the pinned files, and runs
+  `cargo test` and `clippy` for
   `rust-scanner/`. It does **not** run the SDK example tests at the top
   level: they need a `chia_wallet_sdk` wheel built from source (see
   [`BUILD.md`](BUILD.md)), and without it they are reported as skipped.
@@ -108,6 +109,7 @@ property.
 | chia-wallet-sdk branch (the head CHIP-0057 links) | `110f366cc61a14ffb36da60f1cd389356b865b2a` (`110f366`), branch `chip-0057-silent-payments` of https://github.com/kdc2000/chia-wallet-sdk, pull request [xch-dev/chia-wallet-sdk#407](https://github.com/xch-dev/chia-wallet-sdk/pull/407) |
 | `chia_wallet_sdk` wheel the SDK examples and their tests require | `0.36.0+g1c362a25`, built from the branch's commit `1c362a25` (the commit before the head, which differs from it in the napi type definitions only); see [`BUILD.md`](BUILD.md) |
 | CHIP-0057 test vectors | `tests/data/chip-0057-test_vectors.json` and `pure-python/tests/data/chip-0057-test_vectors.json`, byte-identical copies of the CHIP's file; every loader checks their SHA-256 |
+| Block-level test vectors | `pure-python/block_vectors.json`, SHA-256 `f151edf66bc9810f1ba9a77f94ee58af146e5eb27a360c6701b9a1c0ceed89a2`, checked by `pure-python/tests/test_block_vectors.py`, by `rust-scanner/crates/sp-client/tests/block_vectors.rs` and in CI |
 
 CHIP-0057 names the commit of this repository it refers to; a README cannot name
 its own commit.
@@ -335,6 +337,14 @@ python gen_test_vectors.py test_vectors.json
 
 Copies of that file drive the tests of both Python implementations
 (`pure-python/tests/data/` and `tests/data/`) and of `rust-scanner/`.
+
+`pure-python/gen_block_vectors.py` generates a second file,
+`pure-python/block_vectors.json`: whole blocks (coin spends with puzzle
+reveals and solutions, and the coins they create) with the eligible spends,
+wrapper list, spend groups, tweak points and detections a scanner must
+compute from each. The reference implementation and `rust-scanner/` both
+check it; see [`pure-python/README.md`](pure-python/README.md) for the list of
+blocks and the format.
 
 ## rust-scanner
 
