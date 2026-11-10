@@ -550,7 +550,7 @@ def test_spend_coin_script_spends_the_detected_coin(legacy, capsys):
     assert not _is_spent(sim, record["coin_id"])
 
     pushed = []
-    argv = [record["coin_id"], *RECIPIENT.split()] + (["--legacy-keys"] if legacy else [])
+    argv = [record["coin_id"], *RECIPIENT.split(), "--broadcast"] + (["--legacy-keys"] if legacy else [])
     _run_main(spend_coin, argv, sim, pushed)
     out, err = capsys.readouterr()
 
@@ -965,6 +965,120 @@ def test_send_payment_reports_a_failed_coin_lookup(tmp_path, capsys):
     assert exc.value.code == 1
     err = capsys.readouterr().err
     assert "Coin lookup failed" in err and "No unspent coins" not in err
+
+
+# --------------------------------------------------------------------------
+# spend_coin.py: dry run by default, --fee, --dest / --dest-index, the warning
+# --------------------------------------------------------------------------
+
+def _recipient_keyfile(tmp_path):
+    path = tmp_path / "recipient.txt"
+    path.write_text(RECIPIENT + "\n")
+    return ["-f", str(path)]
+
+
+def test_spend_coin_is_a_dry_run_by_default(tmp_path, capsys):
+    """Without --broadcast the spend is built, signed and summarized; nothing is
+    pushed and the coin stays unspent. The linkability warning names the default
+    destination (wallet index 0)."""
+    sim = sdk.Simulator()
+    keys = sdk_adapter.keys_from_mnemonic(RECIPIENT)
+    _height, record = _paid_coin(sim, keys)
+
+    pushed = []
+    _run_main(spend_coin, [record["coin_id"], *_recipient_keyfile(tmp_path)], sim, pushed)
+    out, err = capsys.readouterr()
+
+    assert pushed == [] and not _is_spent(sim, record["coin_id"])
+    assert spend_coin.DRY_RUN_NOTICE in out and "SUCCESS" not in out
+    dest_address = shared.puzzle_hash_to_address(sdk_adapter.wallet_puzzle_hash(RECIPIENT, 0))
+    assert f"Input:               coin {record['coin_id']} ({record['amount']} mojos)" in out
+    assert f"Output:              {record['amount']} mojos -> {dest_address}" in out
+    assert "Fee:                 0 mojos" in out
+    assert spend_coin.ZERO_FEE_WARNING in err
+    assert "WARNING (privacy):" in err and "links them on chain" in err
+    assert "your standard wallet address at index 0 (m/12381/8444/2/0), the same default for every coin" in err
+    onetime_sk_hex = sdk_adapter.derive_onetime_sk(keys.spend_sk(), record["tweak"]).to_bytes().hex()
+    assert onetime_sk_hex not in out and onetime_sk_hex not in err
+
+
+def test_spend_coin_fee_and_dest_index(tmp_path, capsys):
+    """--fee is taken from the coin and paid; --dest-index picks the wallet
+    address the rest goes to."""
+    sim = sdk.Simulator()
+    keys = sdk_adapter.keys_from_mnemonic(RECIPIENT)
+    _height, record = _paid_coin(sim, keys)
+
+    pushed = []
+    argv = [record["coin_id"], *_recipient_keyfile(tmp_path), "--fee", "40", "--dest-index", "7", "--broadcast"]
+    _run_main(spend_coin, argv, sim, pushed)
+    out, err = capsys.readouterr()
+
+    assert len(pushed) == 1 and _is_spent(sim, record["coin_id"])
+    assert "SUCCESS! Transaction submitted via coinset (push_tx)." in out
+    assert "Fee:                 40 mojos" in out
+    assert spend_coin.ZERO_FEE_WARNING not in err
+    assert "your standard wallet address at index 7 (m/12381/8444/2/7)" in err
+    assert "the same default for every coin" not in err
+    assert _unspent_amounts(sim, sdk_adapter.wallet_puzzle_hash(RECIPIENT, 7)) == [record["amount"] - 40]
+    assert _unspent_amounts(sim, sdk_adapter.wallet_puzzle_hash(RECIPIENT, 0)) == []
+
+
+def test_spend_coin_dest_address(tmp_path, capsys):
+    """--dest sends to the given txch address (decoded by the SDK)."""
+    sim = sdk.Simulator()
+    keys = sdk_adapter.keys_from_mnemonic(RECIPIENT)
+    _height, record = _paid_coin(sim, keys)
+    dest_ph = bytes(range(32))
+    dest = shared.puzzle_hash_to_address(dest_ph)
+
+    pushed = []
+    _run_main(spend_coin, [record["coin_id"], *_recipient_keyfile(tmp_path), "--dest", dest, "--broadcast"], sim, pushed)
+    out, err = capsys.readouterr()
+
+    assert len(pushed) == 1 and _is_spent(sim, record["coin_id"])
+    assert f"Sent {record['amount']} mojos to {dest}" in out
+    assert f"the address given with --dest ({dest})" in err and "WARNING (privacy):" in err
+    assert _unspent_amounts(sim, dest_ph) == [record["amount"]]
+    assert _unspent_amounts(sim, sdk_adapter.wallet_puzzle_hash(RECIPIENT, 0)) == []
+
+
+@pytest.mark.parametrize(
+    "extra, code",
+    [
+        (["--dest", "DEST", "--dest-index", "1"], 2),
+        (["--dest", "txch1notanaddress"], 2),
+        (["--dest", "MAINNET"], 2),
+        (["--dest", "SP"], 2),
+        (["--dest-index", "-1"], 2),
+        (["--fee", "-1"], 2),
+        (["--fee", "2500", "--broadcast"], 1),  # the whole coin
+    ],
+    ids=["dest-and-index", "bad-address", "mainnet-address", "silent-payment-address",
+         "negative-index", "negative-fee", "fee-takes-the-coin"],
+)
+def test_spend_coin_rejects_bad_destination_and_fee(extra, code, tmp_path, capsys):
+    sim = sdk.Simulator()
+    keys = sdk_adapter.keys_from_mnemonic(RECIPIENT)
+    _height, record = _paid_coin(sim, keys)
+    assert record["amount"] == 2_500
+    names = {
+        "DEST": shared.puzzle_hash_to_address(bytes(32)),
+        "MAINNET": shared.puzzle_hash_to_address(bytes(32), "xch"),
+        "SP": sdk_adapter.encode_silent_payment_address(keys),
+    }
+    pushed = []
+    with mock.patch("coinset.subprocess.run") as run:
+        run.side_effect = _coinset_backed_by(sim, pushed)
+        with mock.patch.object(sys, "argv", ["spend_coin.py", record["coin_id"], *_recipient_keyfile(tmp_path),
+                                             *[names.get(a, a) for a in extra]]):
+            with pytest.raises(SystemExit) as exc:
+                spend_coin.main()
+    assert exc.value.code == code
+    assert pushed == [] and not _is_spent(sim, record["coin_id"])
+    if code == 2:
+        assert run.call_count == 0  # refused before any lookup
+    capsys.readouterr()
 
 
 def test_legacy_flag_exists_only_on_the_three_recipient_scripts():

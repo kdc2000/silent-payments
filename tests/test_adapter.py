@@ -331,3 +331,19 @@ def test_scanner_never_swallows_a_block_failure():
     assert "optional=True" not in source
     assert "get_puzzle_and_solution(" not in source
     assert "coinset.get_block_spends(" in source
+
+
+def test_send_and_spend_broadcast_only_behind_the_broadcast_flag():
+    """send_payment.py and spend_coin.py reach push_tx / submit_transaction only
+    after the ``if not args.broadcast: ... return`` dry-run gate, and
+    send_payment.py has no whole-coin default amount."""
+    for name in ("send_payment.py", "spend_coin.py"):
+        source = (REPO / name).read_text()
+        gate = source.index("if not args.broadcast:")
+        for call in ("coinset.push_tx(", "sage.submit_transaction("):
+            positions = [m.start() for m in re.finditer(re.escape(call), source)]
+            assert positions and all(p > gate for p in positions), (name, call)
+        assert '"--broadcast"' in source
+    send_source = (REPO / "send_payment.py").read_text()
+    assert 'selected[0]["amount"] - args.fee' not in send_source
+    assert "if args.amount is None:" in send_source

@@ -48,6 +48,7 @@ from typing import NoReturn
 import chia_rs
 from chia_wallet_sdk import (
     Action,                   # send-build pipeline
+    Address,                  # wallet address (txch1...) -> puzzle hash, for spend_coin.py --dest
     Clvm,
     Coin,
     CoinSpend,                # re-exported for callers/typing
@@ -373,6 +374,26 @@ def wallet_puzzle_hash(mnemonic: str, index: int) -> bytes:
     clvm = Clvm()
     spend = clvm.standard_spend(wallet_pk.derive_synthetic(), clvm.delegated_spend([]))
     return bytes(spend.puzzle.tree_hash())
+
+
+def wallet_address_puzzle_hash(address: str, testnet: bool = True) -> bytes:
+    """Decode a standard wallet address (``txch1...`` / ``xch1...``) to its puzzle hash.
+
+    The SDK's ``Address.decode`` checks the bech32m encoding and checksum. Raises
+    ``ValueError`` on an undecodable address, on a prefix other than the network's
+    (``txch`` for testnet, ``xch`` for mainnet — a silent payment address
+    ``tspxch1...`` is not a wallet address), and on a payload that is not 32 bytes.
+    """
+    expected = "txch" if testnet else "xch"
+    decoded = Address.decode(address)  # ValueError on a bad encoding / checksum
+    if decoded.prefix != expected:
+        raise ValueError(
+            f"expected a {expected}1... wallet address, got prefix {decoded.prefix!r}"
+        )
+    puzzle_hash = bytes(decoded.puzzle_hash)
+    if len(puzzle_hash) != 32:
+        raise ValueError(f"address payload is {len(puzzle_hash)} bytes, expected 32")
+    return puzzle_hash
 
 
 def default_change_puzzle_hash(mnemonic: str) -> bytes:

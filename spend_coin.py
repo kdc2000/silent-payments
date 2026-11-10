@@ -14,14 +14,23 @@ Given the recipient's mnemonic and a coin ID, this program:
 3. Derives the one-time secret key EXPLICITLY from that tweak and the spend
    secret key (sdk_adapter.derive_onetime_sk) — the only step that needs the
    spend secret key.
-4. Builds the spend via the sdk_adapter standard-spend helper to the recipient's
-   STANDARD wallet address m/12381/8444/2/0 (the adapter standard-wallet
-   puzzle-hash deriver at index 0) — the SDK curries the SYNTHETIC of the
-   one-time sk and emits a single full-amount CREATE_COIN (fee=0).
-5. Signs via sdk_adapter.build_signed_spend_bundle([onetime_sk.derive_synthetic()]),
-   bridges via sdk_bundle_to_wire_dict, and broadcasts via the coinset push path
-   (default) or Sage (--sage), surfacing a node success:false response (a
-   rejected bundle is "submitted" yet never block-included).
+4. Builds the spend via the sdk_adapter standard-spend helper to the
+   destination: by default the recipient's STANDARD wallet address
+   m/12381/8444/2/<--dest-index> (index 0 unless given; the adapter
+   standard-wallet puzzle-hash deriver), or the address given with --dest. The
+   SDK curries the SYNTHETIC of the one-time sk and emits one CREATE_COIN of the
+   coin amount minus --fee (plus a RESERVE_FEE when the fee is not 0).
+5. Signs via sdk_adapter.build_signed_spend_bundle([onetime_sk.derive_synthetic()])
+   and bridges via sdk_bundle_to_wire_dict. By default this is a DRY RUN: the
+   summary (input, output, fee) is printed and nothing is sent. With --broadcast
+   the bundle is pushed via the coinset push path or Sage (--sage), surfacing a
+   node success:false response (a rejected bundle is "submitted" yet never
+   block-included).
+
+PRIVACY: every silent payment arrives at its own one-time address. Spending
+several of them to ONE address (the default destination is the same wallet
+address every time) links them on chain to that address and to each other. The
+script prints this warning; give each coin its own --dest or --dest-index.
 
 The script spends XCH outputs. A detected output in a CAT (its record carries a
 wrapper) is reported with its asset and refused (exit 1) before any key is
@@ -37,10 +46,16 @@ Keys come from the mnemonic with the hardened derivation CHIP-0057 requires.
 to an address generated before the CHIP's hardened-derivation revision; it must
 never be used for a new address.
 
+The mnemonic comes from -f FILE or the interactive prompt. Words on the command
+line still work but print a warning (they are visible in the process list and
+shell history).
+
 Usage:
-    python spend_coin.py <coin_id_hex> -f keyfile.txt
-    python spend_coin.py <coin_id_hex> [recipient_mnemonic]
-    python spend_coin.py <coin_id_hex> --sage
+    python spend_coin.py <coin_id_hex> -f keyfile.txt                          # dry run
+    python spend_coin.py <coin_id_hex> -f keyfile.txt --fee 50 --dest-index 7 --broadcast
+    python spend_coin.py <coin_id_hex> -f keyfile.txt --dest txch1... --broadcast
+    python spend_coin.py <coin_id_hex>                                         # prompts
+    python spend_coin.py <coin_id_hex> -f keyfile.txt --sage --broadcast
     python spend_coin.py <coin_id_hex> -f keyfile.txt --legacy-keys
 """
 
@@ -48,15 +63,67 @@ import sys
 import argparse
 
 import shared
-from shared import load_mnemonic
+from shared import load_mnemonic, warn_secret_on_argv
 
 import sdk_adapter
 import coinset
 
-parser = argparse.ArgumentParser(description="Spend a silent payment coin")
+ZERO_FEE_WARNING = (
+    "WARNING: the fee is 0 mojos. A transaction without a fee can wait in the "
+    "mempool and is the first to be dropped when the mempool is full. Set --fee N."
+)
+DRY_RUN_NOTICE = (
+    "DRY RUN: the transaction was built and signed but NOT broadcast. "
+    "Re-run with --broadcast to send it."
+)
+LINKABILITY_WARNING = (
+    "WARNING (privacy): each silent payment arrives at its own one-time address. "
+    "Spending several of them to the same address links them on chain to that "
+    "address and to each other, for anyone to see. The destination here is "
+    "{destination}. To keep received payments unlinked, send each coin to an "
+    "address that is used for nothing else (--dest ADDRESS, or a different "
+    "--dest-index N per coin)."
+)
+
+parser = argparse.ArgumentParser(
+    description="Spend a silent payment coin (dry run by default; --broadcast sends it)",
+    epilog="Keep the mnemonic off the command line: use -f FILE or the prompt.",
+)
 parser.add_argument("coin_id", help="Coin ID hex to spend")
-parser.add_argument("mnemonic_words", nargs="*", help="Recipient mnemonic words")
+parser.add_argument(
+    "mnemonic_words",
+    nargs="*",
+    help="Recipient mnemonic words on the command line (visible in the process "
+    "list and shell history; prefer -f FILE or the prompt)",
+)
 parser.add_argument("-f", "--mnemonic-file", help="File containing recipient mnemonic")
+parser.add_argument(
+    "--fee",
+    type=int,
+    default=0,
+    help="Transaction fee in mojos, taken from the coin (default: 0)",
+)
+destination = parser.add_mutually_exclusive_group()
+destination.add_argument(
+    "--dest",
+    metavar="ADDRESS",
+    help="Destination wallet address (txch1...). Default: the recipient's own "
+    "standard wallet address at --dest-index",
+)
+destination.add_argument(
+    "--dest-index",
+    type=int,
+    default=None,
+    metavar="N",
+    help="Index of the recipient's standard wallet address to send to, "
+    "m/12381/8444/2/N (default: 0)",
+)
+parser.add_argument(
+    "--broadcast",
+    action="store_true",
+    help="Broadcast the transaction. Without this flag the script is a dry run: "
+    "it builds and signs the transaction, prints the summary and stops",
+)
 parser.add_argument(
     "--legacy-keys",
     action="store_true",
@@ -102,9 +169,22 @@ def main():
     if coin_id.startswith("0x"):
         coin_id = coin_id[2:]
 
+    # Check the destination and fee arguments before any key or chain lookup.
+    if args.fee < 0:
+        parser.error("--fee must not be negative")
+    if args.dest_index is not None and args.dest_index < 0:
+        parser.error("--dest-index must not be negative")
+    dest_ph = None
+    if args.dest is not None:
+        try:
+            dest_ph = sdk_adapter.wallet_address_puzzle_hash(args.dest, testnet=True)
+        except ValueError as exc:
+            parser.error(f"invalid --dest address: {exc}")
+
     if args.mnemonic_file:
         mnemonic = load_mnemonic(["-f", args.mnemonic_file], prompt="Enter recipient mnemonic: ")
     elif args.mnemonic_words:
+        warn_secret_on_argv("the mnemonic", "-f FILE or the interactive prompt")
         mnemonic = " ".join(args.mnemonic_words)
     else:
         mnemonic = load_mnemonic([], prompt="Enter recipient mnemonic: ")
@@ -182,13 +262,33 @@ def main():
     print(f"Label:                {match.label}")
     print()
 
-    # Destination: the recipient's STANDARD wallet m/12381/8444/2/0. The SDK
-    # derives the puzzle hash; shared.puzzle_hash_to_address is IO/display glue only.
-    dest_ph = sdk_adapter.wallet_puzzle_hash(mnemonic, 0)
+    # The fee comes out of the coin: at least one mojo must be left to send.
+    fee = args.fee
+    if fee >= match.amount:
+        print(
+            f"ERROR: --fee {fee} leaves nothing to send from a coin of "
+            f"{match.amount} mojos.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    send_amount = match.amount - fee
+
+    # Destination: --dest ADDRESS, else the recipient's STANDARD wallet
+    # m/12381/8444/2/<--dest-index> (index 0 by default). The SDK derives the
+    # puzzle hash; shared.puzzle_hash_to_address is IO/display glue only.
+    if dest_ph is not None:
+        dest_description = f"the address given with --dest ({args.dest})"
+    else:
+        dest_index = args.dest_index if args.dest_index is not None else 0
+        dest_ph = sdk_adapter.wallet_puzzle_hash(mnemonic, dest_index)
+        dest_description = (
+            f"your standard wallet address at index {dest_index} "
+            f"(m/12381/8444/2/{dest_index})"
+        )
+        if args.dest_index is None:
+            dest_description += ", the same default for every coin"
     dest_address = shared.puzzle_hash_to_address(dest_ph)
-    print(f"Destination address: {dest_address}")
-    print(f"Destination PH:      {dest_ph.hex()}")
-    print()
+    print(LINKABILITY_WARNING.format(destination=dest_description), file=sys.stderr)
 
     # The one-time secret key is (spend_sk + tweak) mod r: derived here, explicitly,
     # from the detection's tweak and the spend SECRET key — the only place the
@@ -197,16 +297,33 @@ def main():
 
     # The signing key is the SYNTHETIC of the one-time sk (the curried AGG_SIG_ME
     # pk is the synthetic, never the raw one-time sk). Build the spend
-    # via the adapter (fee=0 -> one full-amount CREATE_COIN, no reserve_fee).
+    # via the adapter: one CREATE_COIN of the coin amount minus the fee, plus a
+    # RESERVE_FEE when the fee is not 0.
     synthetic_sk = onetime_sk.derive_synthetic()
     spend_coin_spends = sdk_adapter.build_spend_to_address(
-        onetime_sk, match, dest_ph, match.amount, fee=0
+        onetime_sk, match, dest_ph, match.amount, fee=fee
     )
 
+    # Sign. The signed bundle is never printed: anyone holding it could push it.
     bundle = sdk_adapter.build_signed_spend_bundle(spend_coin_spends, [synthetic_sk])
     wire = sdk_adapter.sdk_bundle_to_wire_dict(bundle)
 
-    print(f"Sending {amount} mojos to your standard wallet address...")
+    print("=== Spend ===")
+    print(f"Input:               coin {coin_id} ({match.amount} mojos)")
+    print(f"Output:              {send_amount} mojos -> {dest_address}")
+    print(f"Destination address: {dest_address}")
+    print(f"Destination PH:      {dest_ph.hex()}")
+    print(f"Fee:                 {fee} mojos")
+    print()
+    if fee == 0:
+        print(ZERO_FEE_WARNING, file=sys.stderr)
+
+    # Dry run unless --broadcast: stop here, nothing leaves this machine.
+    if not args.broadcast:
+        print(DRY_RUN_NOTICE)
+        return
+
+    print(f"Sending {send_amount} mojos to {dest_address}...")
 
     if args.sage:
         from sage_rpc import SageRPC
@@ -230,7 +347,7 @@ def main():
         via = "coinset (push_tx)"
 
     print(f"SUCCESS! Transaction submitted via {via}.")
-    print(f"Sent {amount} mojos to {dest_address}")
+    print(f"Sent {send_amount} mojos to {dest_address}")
 
 
 if __name__ == "__main__":
