@@ -30,8 +30,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config: ServiceConfig = args.into();
 
     tracing::info!(
-        "Starting sp-service on port {} for {}",
-        config.ws_port,
+        "Starting sp-service on {} for {}",
+        config.listen_addr(),
         config.network
     );
 
@@ -88,9 +88,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = create_router(state.clone());
 
     // Bind TCP listener
-    let addr = format!("0.0.0.0:{}", config.ws_port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // Loopback unless --bind says otherwise: the API has no TLS and no
+    // authentication.
+    let addr = config.listen_addr();
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("WebSocket server listening on ws://{}", addr);
+    if !addr.ip().is_loopback() {
+        tracing::warn!(
+            "listening on {}, which is not a loopback address: the API has no TLS and no authentication",
+            addr.ip()
+        );
+    }
 
     // Spawn indexer task (tracks tip height via RPC polling)
     let state_indexer = state.clone();

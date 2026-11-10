@@ -169,6 +169,7 @@ async fn start_server(index: TweakIndex) -> (String, Arc<AppState>) {
         rpc_url: "https://localhost:8555".to_string(),
         rpc_cert_path: std::path::PathBuf::from("/dev/null"),
         rpc_key_path: std::path::PathBuf::from("/dev/null"),
+        ws_bind: sp_service::config::DEFAULT_WS_BIND,
         ws_port: 0,
         index_db_path: std::path::PathBuf::from("/dev/null"),
         poll_interval_secs: 5,

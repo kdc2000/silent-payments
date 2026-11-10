@@ -1,4 +1,5 @@
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -78,12 +79,17 @@ pub struct ServiceConfig {
     pub rpc_url: String,
     pub rpc_cert_path: PathBuf,
     pub rpc_key_path: PathBuf,
+    /// Address the WebSocket server listens on (`--bind`, loopback by default).
+    pub ws_bind: IpAddr,
     pub ws_port: u16,
     pub index_db_path: PathBuf,
     pub poll_interval_secs: u64,
     pub prune_interval_secs: u64,
     pub start_height: Option<u32>,
 }
+
+/// Default listen address of the WebSocket server: loopback only.
+pub const DEFAULT_WS_BIND: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// Command-line arguments parsed via clap.
 #[derive(Debug, Parser)]
@@ -109,6 +115,13 @@ pub struct CliArgs {
     #[arg(long)]
     pub rpc_key: Option<PathBuf>,
 
+    /// Address the WebSocket server listens on. The default is the loopback
+    /// address: the API has no TLS and no authentication, so it is reachable
+    /// from this machine only unless another address is given (`0.0.0.0` for
+    /// every IPv4 interface).
+    #[arg(long, default_value_t = DEFAULT_WS_BIND)]
+    pub bind: IpAddr,
+
     /// WebSocket server listen port.
     #[arg(long, default_value_t = 9999)]
     pub port: u16,
@@ -132,6 +145,13 @@ pub struct CliArgs {
     pub start_height: Option<u32>,
 }
 
+impl ServiceConfig {
+    /// The socket address the WebSocket server binds: `ws_bind` and `ws_port`.
+    pub fn listen_addr(&self) -> SocketAddr {
+        SocketAddr::new(self.ws_bind, self.ws_port)
+    }
+}
+
 impl From<CliArgs> for ServiceConfig {
     fn from(args: CliArgs) -> Self {
         let cert_dir = args.network.default_rpc_cert_dir();
@@ -146,6 +166,7 @@ impl From<CliArgs> for ServiceConfig {
             rpc_key_path: args
                 .rpc_key
                 .unwrap_or_else(|| cert_dir.join("private_full_node.key")),
+            ws_bind: args.bind,
             ws_port: args.port,
             index_db_path: args.index_db,
             poll_interval_secs: args.poll_interval,
@@ -188,6 +209,26 @@ mod tests {
             "mainnet path should contain 'mainnet': {:?}",
             mainnet_path
         );
+    }
+
+    #[test]
+    fn test_service_listens_on_loopback_by_default() {
+        let config: ServiceConfig = CliArgs::parse_from(["sp-service"]).into();
+        assert_eq!(config.ws_bind, DEFAULT_WS_BIND);
+        assert!(config.ws_bind.is_loopback());
+        assert_eq!(config.listen_addr().to_string(), "127.0.0.1:9999");
+    }
+
+    #[test]
+    fn test_bind_flag_overrides_the_listen_address() {
+        let config: ServiceConfig =
+            CliArgs::parse_from(["sp-service", "--bind", "0.0.0.0", "--port", "1234"]).into();
+        assert_eq!(config.listen_addr().to_string(), "0.0.0.0:1234");
+
+        let config: ServiceConfig = CliArgs::parse_from(["sp-service", "--bind", "::1"]).into();
+        assert_eq!(config.listen_addr().to_string(), "[::1]:9999");
+
+        assert!(CliArgs::try_parse_from(["sp-service", "--bind", "not-an-address"]).is_err());
     }
 
     #[test]

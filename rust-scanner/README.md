@@ -207,6 +207,10 @@ Both take `--db <path to blockchain_v2_mainnet.sqlite> --start <height>
   them knows those coins belong to one wallet.
 - The client detects and records CAT coins; spending them (building the CAT
   spend around the one-time key) is left to a wallet.
+- **The service has no TLS and no authentication.** It listens on the
+  loopback address unless `--bind` names another one. Anyone who can reach it
+  can read the index and send it coin IDs to look up, and a client that
+  reaches it over a network sends its `CheckCoinStatus` coin IDs in the clear.
 - This is sample code for testnet use, not a production wallet.
 
 ## Build, test and run
@@ -219,8 +223,11 @@ cargo test
 The service runs next to a synced Chia full node and reads its block database
 and RPC certificates (`--chia-db`, `--rpc-cert`, `--rpc-key` override the
 defaults). The client connects to the service's `/ws` endpoint. The service
-listens on port `9999` by default (`--port`), and the client's default
-`--server-url` is `ws://127.0.0.1:9999/ws`:
+listens on `127.0.0.1`, port `9999`, by default (`--bind`, `--port`), and the
+client's default `--server-url` is `ws://127.0.0.1:9999/ws`. The WebSocket API
+has no TLS and no authentication, so the default reaches only clients on the
+same machine; `--bind 0.0.0.0` (or another address) exposes it to the network
+as it is, and the service logs a warning when it is started that way:
 
 ```bash
 cargo run --bin sp-service -- --network testnet11
