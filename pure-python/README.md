@@ -228,6 +228,86 @@ offline. The scanner needs nothing offer-specific: the payment is one of the
 block's additions, and a CAT settlement coin puts its wrapper in the block's
 wrapper list.
 
+## Block vectors
+
+`test_vectors.json` gives the intermediate values of a payment. A second
+file, `block_vectors.json`, gives whole blocks to feed to a block scanner:
+coin spends with their puzzle reveals and solutions, the coins they create, a
+recipient's keys, and what the scanner must find. Every expected value is
+computed by this implementation from the block; `gen_block_vectors.py`
+generates the file and checks it:
+
+```bash
+python gen_block_vectors.py            # writes block_vectors.json
+python gen_block_vectors.py --check    # exit 1 unless the file is what would be written
+```
+
+The senders' keys are the standard wallet keys of the BIP-39 test mnemonic,
+and the recipient is the one of the CHIP's Vectors 1, 3, 4, 6 and 7, with
+label 1 registered. One small block per behaviour:
+
+| Vector | What it shows |
+|---|---|
+| `single_xch_spend` | One XCH coin pays one output: one eligible spend, one single-input group. |
+| `two_coin_cycle` | Two coins in a 2-cycle; outputs at `k` = 0 and, labeled, at `k` = 1, found from the multi-input group. |
+| `two_coins_one_key_cycle` | Two coins of one key in a cycle: *A*<sub>sum</sub> has one term per coin. |
+| `one_way_assertion` | A third party asserts both members of a cycle and is not asserted back: it does not join. |
+| `ineligible_spend_on_cycle` | A → N → B → A with N not eligible binds nothing; the output derived from A alone is found, the one derived from A and B is not. |
+| `ephemeral_coin_in_cycle` | A coin created and spent in the block is part of the cycle: its key and coin ID count. |
+| `cat_spent_alone` | A CAT coin pays a CAT output; without the wrapper list it is missed. |
+| `xch_and_cat_cycle` | One group across assets, one `k` sequence (CAT at 0, XCH at 1). |
+| `revocable_cat_holder_path` | The holder's path is eligible; the output keeps the revocation layer. |
+| `revocable_cat_hidden_path` | The issuer's hidden path is not eligible, here with *hidden_ph* = *inner_ph* so that only *hidden_flag* decides; its wrapper is in the list. |
+| `revocable_cat_revealed_puzzle_mismatch` | A revealed holder puzzle that is not the one the layer holds: not eligible. |
+| `cat_inside_cat` | Not eligible; the outer wrapper is in the list. |
+| `wrapper_list_order` | One asset ID without and with two hidden puzzle hashes, and a second asset: the list's order. |
+| `two_additions_one_puzzle_hash` | Two coins with one one-time puzzle hash are both detected. |
+| `identity_key_sum` | A cycle whose keys sum to the identity has no tweak point and is skipped. |
+| `offer_maker_paid_through_settlement_coin` | The maker is paid a CAT by the settlement coin (`k` = 0), with XCH change at `k` = 1 under label 0; the settlement coins are not eligible. |
+| `farming_reward_coin_spend` | A spent reward coin in the standard puzzle is an eligible spend. |
+| `condition_code_with_leading_zero` | A condition whose code is `0x0040` is not `ASSERT_CONCURRENT_SPEND` and adds no edge. |
+
+A block here is a list of coin spends and the coins they create. It carries
+no signature, and its coins exist on no chain. Every spend runs, except in
+`revocable_cat_revealed_puzzle_mismatch` and `cat_inside_cat`: those two
+puzzles raise, so such a spend cannot be in a block, and the vectors test the
+recognizer alone (`expected.spends[].runs` is false).
+
+### Format of the block vector file
+
+The conventions are those of the vector file: hex strings without a prefix,
+32-byte scalars and hashes, 48-byte compressed G1 points, JSON numbers for
+`k`, `label`, `amount` and `group`, and a wrapper as an object or null. The
+top-level member `vectors` lists the blocks. Each is identified by its `name`
+and has these members:
+
+- `recipient` — `scan_sk`, `scan_pk`, `spend_pk` and `labels`, the registered
+  label indices (label 0 is always scanned for).
+- `removals` — the block's coin spends in block order, each with its `coin`
+  (`parent_coin_info`, `puzzle_hash`, `amount`), its `coin_id`, and the
+  serialized `puzzle_reveal` and `solution`.
+- `additions` — the coins those spends create, each with `parent_coin_info`,
+  `puzzle_hash`, `amount` and `coin_id`.
+- `expected` — what a scanner computes from the block:
+  - `spends`, one per removal: whether it `runs` and is `eligible`, its `key`
+    and `wrapper` if it is, and `cat_wrapper`, the wrapper it adds to the
+    wrapper list;
+  - `wrapper_list`, in order, and `edges`, the pairs [*X*, *Y*] of the
+    concurrent-spend graph;
+  - `groups`, single-input groups in block order, then multi-input groups,
+    each with `coin_ids`, `a_sum`, `coin_id_l`, `input_hash` and
+    `tweak_point`; for a group that is skipped the last two are null and
+    `no_tweak_point` says why;
+  - `tweak_points`, those of the groups, in order;
+  - `detections`, each with `coin_id`, `k`, `label`, `wrapper`, the bare
+    one-time `puzzle_hash`, `spend_tweak` and `group`, the index of the group
+    that paid it;
+  - `detections_without_wrapper_list`, the coins found with an empty wrapper
+    list, and `not_detected`, coins that a named mistake would report.
+
+The order of multi-input groups and of detections is the reference
+implementation's; the CHIP does not fix it.
+
 ## Tests
 
 ```bash
@@ -245,6 +325,10 @@ Simulator tests). Without them it covers:
 - the machine-readable vectors (`tests/test_chip_vectors_json.py`, driven by
   `tests/data/chip-0057-test_vectors.json`): every payment, label, address,
   address case and the key derivation, recomputed by this implementation;
+- the block vectors (`tests/test_block_vectors.py`, driven by
+  `block_vectors.json`): the file's removals and additions through
+  `eligible_spend`, the wrapper list, the edges, the spend groups, the tweak
+  points and `scan_block`, and the generator reproducing the file;
 - every bullet of the CHIP's "Required Behaviors", plus zero scalars, `K_max`,
   label rules, tweak points and the scripts
   (`tests/test_required_behaviors.py`);
