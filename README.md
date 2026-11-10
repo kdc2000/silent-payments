@@ -9,7 +9,9 @@ the same address cannot be linked on chain. The recipient scans the chain with
 a scan key to find its payments, and spends each one with a one-time key
 derived from its spend key.
 
-**Testnet only. Do not use this code to move mainnet funds.**
+**Testnet only. Do not use this code to move mainnet funds.** See
+[Status and limitations](#status-and-limitations) and the
+[threat model](docs/threat-model.md).
 
 ## The CHIP
 
@@ -36,6 +38,7 @@ Alongside them:
 |-----------|------------|
 | [`scripts/`](scripts/) | **The Sage silent-offer demo** (SDK examples): an offer built with the SDK whose maker is paid at a silent payment address, taken in a Sage wallet on testnet11. See [below](#sage-silent-offer-demo). |
 | [`docs/measurements/`](docs/measurements/) | **Testnet11 records** of the trades made with this code. See [below](#testnet-records). |
+| [`docs/threat-model.md`](docs/threat-model.md) | **Threat model**: what an observer of the chain, the sender, a counterparty in an offer, a holder of the scan key and a server of tweak points each learn, and what has not been analysed. |
 
 All three implementations follow the revised CHIP:
 
@@ -55,6 +58,43 @@ All three implementations follow the revised CHIP:
   of the block's wrapper list. The CHIP's machine-readable test vectors (13 of
   them, including payments through settlement coins) drive the tests of all
   three; `pure-python/gen_test_vectors.py` generates the file.
+
+## Status and limitations
+
+This is sample code that accompanies a draft CHIP. Read
+[`docs/threat-model.md`](docs/threat-model.md) before relying on any privacy
+property.
+
+- **Testnet only.** This code has sent transactions on testnet11 only. It
+  has not been run on mainnet, and the scripts that send refuse mainnet
+  addresses. The only mainnet use is read-only: the measurement tools in
+  `rust-scanner/` read a full node's database.
+- **CHIP-0057 is a draft.** The protocol can still change, and with it the
+  addresses and the test vectors.
+- **Chain reorganisations are not handled.** The Rust service's index and the
+  Rust client's coin store do not roll back when a block is replaced, and the
+  Python scanners keep no state between runs.
+- **CAT outputs are found but not spent by the example spend scripts.**
+  Every scanner detects CAT and revocable CAT outputs. `spend_coin.py` (both
+  the SDK example and the one in `pure-python/`) spends XCH outputs and
+  refuses a CAT output. `pure-python/` can build the CAT spend as a library
+  call (`send_payment.owned_from_detection` and `spend_owned_coins`); the
+  Rust client leaves spending to a wallet.
+- **The example spend scripts sweep to a reused address.** They send a
+  detected coin to the recipient's first ordinary wallet address, which ties
+  the coin to that address on chain. A wallet should not do this.
+- **The Rust service has no TLS and no authentication.** It listens on
+  `127.0.0.1` unless `--bind` names another address. The Rust client sends
+  the coin IDs of its unspent coins to the service to learn which were spent,
+  which shows the service the wallet's coins.
+- **Not audited.** The reference implementation is written to be read, not to
+  resist side channels: its scalar multiplication is a plain loop in Python.
+- **Tests and CI.** GitHub Actions runs the `pure-python/` tests (including
+  randomized property tests), regenerates the CHIP's test vectors and
+  compares them with the pinned file, and runs `cargo test` and `clippy` for
+  `rust-scanner/`. It does **not** run the SDK example tests at the top
+  level: they need a `chia_wallet_sdk` wheel built from source (see
+  [`BUILD.md`](BUILD.md)), and without it they are reported as skipped.
 
 ## Pinned commits
 
@@ -131,8 +171,13 @@ and `generate_address.py` does not offer it.
 python -m pytest
 ```
 
-The tests run offline. They refuse to start unless the pinned `chia_wallet_sdk`
-wheel is installed in the active virtualenv (see `BUILD.md`). They cover the
+The tests run offline and need the pinned `chia_wallet_sdk` wheel in the
+active virtualenv (see `BUILD.md`). Without any `chia_wallet_sdk` wheel, every
+test module is reported as **skipped**, with a message that names `BUILD.md`,
+and nothing is reported as passed; this is what CI sees, since CI does not
+build the wheel. With a wheel that is not the pinned one, or one installed
+outside the virtualenv, the suite refuses to start. Set
+`SP_REQUIRE_SDK_WHEEL=1` to make a missing wheel a failure too. They cover the
 CHIP's machine-readable test vectors (`tests/test_chip0057_vectors.py`), the
 recipient flow end to end in the SDK's simulator, including the scripts
 (`tests/test_recipient_flow.py`), CAT payments (`tests/test_cat_adapter.py`),
@@ -214,6 +259,13 @@ cd pure-python
 pip install -r requirements.txt
 python -m pytest tests/ -q
 ```
+
+The suite includes randomized property tests (`tests/test_properties.py`,
+which needs `hypothesis`): send, scan and spend round trips over random keys,
+labels, assets and input sets, address mutations, malformed points, and spend
+groups against random `ASSERT_CONCURRENT_SPEND` graphs. The default profile
+is small and repeatable; `SP_PROPERTY_PROFILE=deep` runs a larger, randomized
+one.
 
 The scripts have the same names as the SDK examples; see
 [`pure-python/README.md`](pure-python/README.md) for their options, including
