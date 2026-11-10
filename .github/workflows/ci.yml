@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash   # bash -eo pipefail: a failure before a pipe fails the step
+
+jobs:
+  pure-python:
+    name: pure-python tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+    defaults:
+      run:
+        working-directory: pure-python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      # The simulator tests under tests/sim need chia-blockchain, which is not
+      # installed here: tests/sim/conftest.py leaves them uncollected.
+      - name: Tests (the property tests run their small, derandomized profile)
+        run: python -m pytest tests/ -q
+
+  vectors:
+    name: CHIP-0057 test vectors are reproduced
+    runs-on: ubuntu-latest
+    env:
+      VECTORS_SHA256: c4fc3a776dd1805c0e2ea5bef486d17c68e8742e067131968eb0794bc0f85fb8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r pure-python/requirements.txt
+      - name: Generate the vectors with the reference implementation
+        working-directory: pure-python
+        run: python gen_test_vectors.py "$RUNNER_TEMP/test_vectors.json"
+      - name: The generated file is the pinned file, and so is every copy
+        run: |
+          for file in "$RUNNER_TEMP/test_vectors.json" \
+                      pure-python/tests/data/chip-0057-test_vectors.json \
+                      tests/data/chip-0057-test_vectors.json; do
+            echo "$VECTORS_SHA256  $file" | sha256sum --check -
+          done
+
+  rust-scanner:
+    name: rust-scanner (cargo test, clippy)
+    runs-on: ubuntu-latest
+    env:
+      # The toolchain the tree was last checked with. clippy runs with
+      # -D warnings, so a newer toolchain is taken up deliberately.
+      RUST_TOOLCHAIN: "1.93.0"
+    defaults:
+      run:
+        working-directory: rust-scanner
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup override set "$RUST_TOOLCHAIN"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust-scanner/target
+          key: rust-scanner-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('rust-scanner/Cargo.lock') }}
+      # No node and no network: the tests that read a full node's database
+      # have nothing to check when it is absent.
+      - name: Tests
+        run: cargo test --locked
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  sdk-examples-without-wheel:
+    name: SDK example tests skip without the chia_wallet_sdk wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pytest only
+        run: python -m pip install "pytest>=7.0"
+      # The top-level tests need a chia_wallet_sdk wheel built from a pinned
+      # commit of a fork (BUILD.md), a multi-minute source build that CI does
+      # not do. This job checks only that, without the wheel, they are all
+      # reported as skipped and none as passed or failed.
+      - name: Every module is skipped, none passes or fails
+        run: |
+          python -m pytest -rs | tee "$RUNNER_TEMP/pytest.txt"
+          tail -n 1 "$RUNNER_TEMP/pytest.txt" | grep -Eq '^=+ [0-9]+ skipped in '
