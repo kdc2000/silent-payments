@@ -802,6 +802,46 @@ def test_scan_records_the_scanner_py_cross_check(tmp_path):
     assert pushed == []
 
 
+def test_scan_reports_a_scanner_py_cross_check_that_could_not_run(tmp_path, capsys):
+    """scanner.process_block raises BlockScanError for a block it cannot fetch
+    or process. scan then records that the cross-check could not run
+    (inconclusive, no detections) and still records the trade the reference and
+    the SDK agree on; the report says so too."""
+    module = _load_script()
+    sim, run_dir, keyfile, _asset_id, _cat, height = _simulated_trade(tmp_path, module)
+    base = ["-f", str(keyfile), "--run-dir", str(run_dir)]
+    pushed = []
+    failure = module.scanner.BlockScanError(height, "get_block_spends failed")
+    with mock.patch.object(module.scanner, "process_block", side_effect=failure) as process_block:
+        _run(module, base + ["scan", "--poll", "0"], sim, pushed, stand_in_reference=True)
+    assert process_block.call_count == 1
+    out = capsys.readouterr().out
+    assert f"  scanner.py cross-check could not run: block {height}: get_block_spends failed (inconclusive)" in out
+
+    trade = _read_run(run_dir)["trade"]
+    assert trade["agree"] is True and trade["height"] == height
+    assert len(trade["detections"]["sdk"]) == 2 and trade["detections"]["reference"] == trade["detections"]["sdk"]
+    scanner_py = trade["detections"]["scanner_py"]
+    assert scanner_py == {
+        "detections": [], "inconclusive": True, "note": module.SCANNER_PY_NOTE,
+        "error": f"scanner.py cross-check could not run: block {height}: get_block_spends failed",
+    }
+    # The note describes what scanner.py does now.
+    assert "one call" in module.SCANNER_PY_NOTE and "skips" not in module.SCANNER_PY_NOTE
+
+    # Any other error is not swallowed.
+    with mock.patch.object(module.scanner, "process_block", side_effect=ValueError("a bug")):
+        with pytest.raises(ValueError, match="a bug"):
+            _run(module, base + ["scan", "--poll", "0"], sim, pushed, stand_in_reference=True)
+
+    # A later scan that can run replaces the inconclusive result.
+    _run(module, base + ["scan", "--poll", "0"], sim, pushed, stand_in_reference=True)
+    rerun = _read_run(run_dir)["trade"]["detections"]["scanner_py"]
+    assert rerun["inconclusive"] is False and rerun["detections"] == trade["detections"]["sdk"]
+    assert "error" not in rerun
+    assert pushed == []
+
+
 def test_trade_spends_keeps_only_the_trade(tmp_path):
     """trade_spends over the take block merged with another block's spends and an
     unrelated settlement-coin spend returns exactly the take's spends, and

@@ -73,8 +73,9 @@ OP_RESERVE_FEE = 52
 OP_CREATE_PUZZLE_ANNOUNCEMENT = 62
 OP_ASSERT_PUZZLE_ANNOUNCEMENT = 63
 OP_ASSERT_CONCURRENT_SPEND = 64
-SCANNER_PY_NOTE = ("scanner.py fetches each removal on its own and skips a spend it cannot fetch, "
-                   "so zero is inconclusive")
+SCANNER_PY_NOTE = ("scanner.py fetches the block's spends in one call and scans the whole block; a block "
+                   "it cannot fetch or process raises BlockScanError and is never scanned in part")
+SCANNER_PY_COULD_NOT_RUN = "scanner.py cross-check could not run"
 
 
 # --- run state ---
@@ -612,10 +613,17 @@ def cmd_scan(run: Run, args, mnemonic: str) -> None:
     if args.skip_scanner_py:
         scanner_py = previous if previous and not previous.get("skipped") else {"skipped": True}
     else:
-        cli = by_k([public_detection(r) for r in scanner.process_block(
-            height, keys.scan_sk(), keys.spend_pk(), sdk_adapter.label_registry(keys.scan_sk(), [])
-        )])
-        scanner_py = {"detections": cli, "inconclusive": len(cli) == 0, "note": SCANNER_PY_NOTE}
+        try:
+            cli = by_k([public_detection(r) for r in scanner.process_block(
+                height, keys.scan_sk(), keys.spend_pk(), sdk_adapter.label_registry(keys.scan_sk(), [])
+            )])
+        except scanner.BlockScanError as e:
+            # The block could not be fetched or processed: the cross-check did
+            # not run. Inconclusive, and no verdict on the reference's result.
+            scanner_py = {"detections": [], "inconclusive": True, "note": SCANNER_PY_NOTE,
+                          "error": f"{SCANNER_PY_COULD_NOT_RUN}: {e}"}
+        else:
+            scanner_py = {"detections": cli, "inconclusive": len(cli) == 0, "note": SCANNER_PY_NOTE}
 
     cat_payment = [
         r for r in records
@@ -684,6 +692,8 @@ def cmd_scan(run: Run, args, mnemonic: str) -> None:
           "the SDK agrees, tweaks equal")
     if scanner_py.get("skipped"):
         print("  scanner.py: skipped")
+    elif scanner_py.get("error"):
+        print(f"  {scanner_py['error']} (inconclusive)")
     else:
         verdict = "inconclusive (found nothing)" if scanner_py["inconclusive"] else (
             "agrees" if scanner_py["detections"] == found else "DIFFERS (recorded)")
@@ -1201,8 +1211,10 @@ def cmd_report(run: Run, args, mnemonic: str) -> None:
     scanner_py = detections.get("scanner_py") or {"skipped": True}
     if scanner_py.get("skipped"):
         cell = "skipped"
+    elif scanner_py.get("error"):
+        cell = "could not run (inconclusive)"
     elif scanner_py["inconclusive"]:
-        cell = "0 (inconclusive: it skips a spend it cannot fetch)"
+        cell = "0 (inconclusive)"
     else:
         cell = str(len(scanner_py["detections"]))
     out(f"| t1 (the maker) | scanner.py | {cell} |")
@@ -1349,8 +1361,8 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--fixture", help="also write the trade's own spends, additions and expected "
                       "detections (no tweak) to this JSON file")
     scan.add_argument("--skip-scanner-py", action="store_true",
-                      help="skip the scanner.py cross-check (one coinset call per removal; "
-                      "an earlier result is kept)")
+                      help="skip the scanner.py cross-check (it fetches the block again, in one "
+                      "coinset call; an earlier result is kept)")
 
     sweep = sub.add_parser("sweep", help="spend the maker's outputs back to its wallet")
     sweep.add_argument("--broadcast", action="store_true",
