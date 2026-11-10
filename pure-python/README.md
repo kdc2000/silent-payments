@@ -49,6 +49,7 @@ See `requirements.txt`. The footprint is intentionally minimal:
   `cat_v2`, the CHIP-0038 revocation layer and `settlement_payments`.
 - `requests` — HTTP for the optional Sage wallet RPC path.
 - `pytest` — to run the test suite.
+- `hypothesis` — for the property tests only; without it they are skipped.
 
 On-chain lookups use the `coinset` CLI (`coinset -t` for testnet11), which must
 be installed and on `PATH`. The tests need `pytest` and no network access.
@@ -255,6 +256,44 @@ Simulator tests). Without them it covers:
   CATs from one group (`tests/test_send_cats.py`), and the settlement
   payment encoding, DeriveSettlementOutputs and a trade
   (`tests/test_offers_unit.py`).
+
+### Property tests
+
+`tests/test_properties.py` draws its inputs at random (with `hypothesis`) and
+compares the implementation with small models written in the test file:
+
+- **Send and scan.** Random recipient keys, spend groups of one to four
+  coins, labels (the change label 0 included), any number and order of
+  outputs per scan key, in XCH, CATs and revocable CATs. Each recipient finds
+  exactly its own outputs, with the right `k`, label, wrapper and tweak, from
+  the group's keys and from its tweak point alone; the one-time secret key
+  `(b_spend + spend tweak) mod r` gives the one-time public key. Other keys
+  find nothing. Leaving out output `k`, a wrapper of the block's list or a
+  registered label hides that output and every later one to the same scan
+  key. A different input set finds nothing.
+- **Whole blocks.** `build_send` over a random group of XCH, CAT and
+  revocable CAT coins, with bystanders in the block; `scan_block` and the
+  tweak-point path agree, and every coin found is spent with its one-time key
+  in a bundle that `check_bundle` accepts.
+- **Addresses.** Round trip; up to three changed characters are rejected; a
+  flipped payload bit is rejected unless it is a point's sign bit, which
+  gives the negated key; the version, length and padding rules against a
+  model; keys that are the identity, off the curve or outside the subgroup.
+- **Tweak points from another party.** Malformed points are refused before
+  any multiplication, and skipped in a block without hiding its payments.
+- **Spend groups.** Random `ASSERT_CONCURRENT_SPEND` graphs over eligible
+  spends of every asset, with spends that are not eligible on the cycles:
+  the groups are the singletons and the strongly connected components of two
+  or more (computed in the test by transitive closure), and a spend that
+  asserts without being asserted back never joins.
+
+The default profile is small and derandomized (the same examples on every
+run; it adds about 20 seconds to the suite). A larger, randomized profile,
+about seven minutes:
+
+```bash
+SP_PROPERTY_PROFILE=deep python -m pytest tests/test_properties.py
+```
 
 ## Simulator tests
 

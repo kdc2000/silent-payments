@@ -2,3 +2,5 @@ chia_rs>=0.17.0
 chia-puzzles-py>=0.20.0
 requests>=2.32.0
 pytest
+# tests/test_properties.py only; without it those tests are skipped
+hypothesis>=6.100

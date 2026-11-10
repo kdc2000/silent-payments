@@ -25,3 +25,6 @@ mnemonic.txt
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+
+# hypothesis example database (the property tests do not use one)
+.hypothesis/
