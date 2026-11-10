@@ -187,9 +187,12 @@ cannot prevent it.
   into one tells every past sender about every other payment it merged.
 - **Swept to a reused address.** Sending received coins to an ordinary,
   reused address ties them to that address and to everything else it holds.
-  The example `spend_coin.py` scripts in this repository do exactly this:
-  they send a detected coin to the recipient's first ordinary wallet
-  address. That is fine for a test and wrong for a wallet.
+  The example `spend_coin.py` scripts in this repository do exactly this by
+  default: they send a detected coin to the recipient's first ordinary
+  wallet address. That is fine for a test and wrong for a wallet. The SDK
+  example prints a warning each time and can send to another address
+  (`--dest`) or to another index of the recipient's wallet (`--dest-index`);
+  the one in `pure-python/` always uses the first address.
 - **Paid onward.** Paying from a received coin is no worse than paying from
   any coin, but the sender of the original payment sees the spend.
 
@@ -358,7 +361,10 @@ also depends on its server noticing the reorganisation.
 None of the implementations here does this. The Rust service and client do
 not roll back: data recorded for an orphaned block stays, and the block that
 replaced it is not indexed or scanned again. The Python scanners keep no
-state between runs and scan whatever range they are given.
+state between runs and scan whatever range they are given. The SDK example
+`scanner.py` stays 6 blocks below the peak by default (`--confirmations`),
+which avoids the blocks most likely to be replaced and does nothing about a
+deeper reorganisation.
 
 ## What has not been analysed
 

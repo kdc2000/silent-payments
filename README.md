@@ -73,16 +73,21 @@ property.
   addresses and the test vectors.
 - **Chain reorganisations are not handled.** The Rust service's index and the
   Rust client's coin store do not roll back when a block is replaced, and the
-  Python scanners keep no state between runs.
+  Python scanners keep no state between runs. The SDK example `scanner.py`
+  only avoids the most recent blocks: it stops 6 blocks below the peak unless
+  `--confirmations` says otherwise.
 - **CAT outputs are found but not spent by the example spend scripts.**
   Every scanner detects CAT and revocable CAT outputs. `spend_coin.py` (both
   the SDK example and the one in `pure-python/`) spends XCH outputs and
   refuses a CAT output. `pure-python/` can build the CAT spend as a library
   call (`send_payment.owned_from_detection` and `spend_owned_coins`); the
   Rust client leaves spending to a wallet.
-- **The example spend scripts sweep to a reused address.** They send a
-  detected coin to the recipient's first ordinary wallet address, which ties
-  the coin to that address on chain. A wallet should not do this.
+- **The example spend scripts sweep to a reused address by default.** They
+  send a detected coin to the recipient's first ordinary wallet address,
+  which ties the coin to that address on chain. A wallet should not do this.
+  The SDK example `spend_coin.py` prints a warning about it and takes another
+  destination (`--dest`, `--dest-index`); the one in `pure-python/` always
+  uses the first address.
 - **The Rust service has no TLS and no authentication.** It listens on
   `127.0.0.1` unless `--bind` names another address. The Rust client sends
   the coin IDs of its unspent coins to the service to learn which were spent,
@@ -133,26 +138,75 @@ your `PATH`. Sending through a [Sage](https://github.com/xch-dev/sage) wallet
 # Generate a silent payment address (add --label 1 for a labeled address)
 python generate_address.py -f mnemonic.txt
 
-# Send a silent payment: the single coin at the first wallet address, via coinset
-python send_payment.py <silent_payment_address> -f mnemonic.txt
+# Send a silent payment from the single coin at the first wallet address.
+# Dry run (the default): build and sign, print inputs, outputs, fee and change, send nothing
+python send_payment.py <silent_payment_address> -f mnemonic.txt --amount 1000 --fee 50
+# Send it, via coinset
+python send_payment.py <silent_payment_address> -f mnemonic.txt --amount 1000 --fee 50 --broadcast
 # ... or through a Sage wallet (selects coins; several coins are bound together)
-python send_payment.py <silent_payment_address> --sage --amount 1000 [--fee 50]
+python send_payment.py <silent_payment_address> --sage --amount 1000 --fee 50 --broadcast
 
 # Scan a block range for incoming payments (XCH and CATs)
 python scanner.py -s <start_height> [-e <end_height>] -f mnemonic.txt [--labels 1,2,3]
+python scanner.py -s <start_height> -f mnemonic.txt --confirmations 0   # up to the peak
 
-# Watch-only scan: scan secret key + spend PUBLIC key, no mnemonic
-python scanner.py -s <start_height> --scan-key <scan_sk_hex> --spend-key <spend_pk_hex>
+# Watch-only scan: scan secret key (in a file) + spend PUBLIC key, no mnemonic
+python scanner.py -s <start_height> --scan-key-file scan_sk.hex --spend-key <spend_pk_hex>
+
+# Scan through a full node instead of the hosted API (it must serve testnet11)
+python scanner.py -s <start_height> -f mnemonic.txt --local
+python scanner.py -s <start_height> -f mnemonic.txt --node https://mynode:8555
 
 # Check whether one coin is a payment to you (single-input payments only)
 python scan_coin.py <coin_id_hex> -f mnemonic.txt
 
-# Spend a detected coin to your standard wallet address
-python spend_coin.py <coin_id_hex> -f mnemonic.txt [--sage]
+# Spend a detected coin. Dry run (the default): detect, build and sign, print input, output and fee
+python spend_coin.py <coin_id_hex> -f mnemonic.txt --fee 50
+# Send it to your standard wallet address at index 7, or to any wallet address
+python spend_coin.py <coin_id_hex> -f mnemonic.txt --fee 50 --dest-index 7 --broadcast
+python spend_coin.py <coin_id_hex> -f mnemonic.txt --fee 50 --dest txch1... --broadcast [--sage]
 ```
 
-A mnemonic can be given with `-f <file>`, as words on the command line, or at a
-hidden prompt.
+**Keep secrets off the command line.** Give a mnemonic with `-f <file>` or at
+the hidden prompt, and a watch-only scan key with `--scan-key-file <file>`. The
+scripts still accept the mnemonic words as arguments (and `scanner.py` still
+accepts `--scan-key <hex>`), but print a warning when they do: command-line
+arguments can be read by other processes on the machine and are saved in shell
+history.
+
+**Nothing is sent without `--broadcast`.** `send_payment.py` requires
+`--amount` (mojos): without it the script shows the coin it would spend and
+exits with status 1, and nothing is built. With `--amount` and no `--broadcast`
+it builds and signs the transaction, prints the summary and stops.
+`spend_coin.py` is a dry run in the same way. In both, `--fee` defaults to 0,
+and a fee of 0 prints a warning. With `--sage`, the connection is accepted only
+if Sage presents its own `wallet.crt`, the certificate the script
+authenticates with.
+
+**Where the scan ends.** `scanner.py` stops `--confirmations` blocks below the
+peak (default 6, about two minutes on testnet11), because a block near the peak
+can still be replaced; `--end` cannot reach above that height, and
+`--confirmations 0` scans up to the peak. A payment in one of the last 6 blocks
+is therefore not reported until a later run. The scanner prints the height to
+continue from (`-s <height>`).
+
+**A block is scanned whole or the scan stops.** Each transaction block is
+fetched in two `coinset` calls (all its spends, then its additions and
+removals), and the spends are checked against the removals. If a block cannot
+be fetched completely after `--retries` retries (default 2), or cannot be
+processed, the scanner stops: the payments found so far are already printed, it
+names the block, prints `Resume with: -s <height>` and exits with status 1. It
+never reports such a block as having no payments. With `--node` or `--local`
+the scanner asks the node which network it serves and refuses to scan unless
+the answer is testnet11.
+
+**Where a spent coin goes.** `spend_coin.py` sends the coin, minus `--fee`, to
+`--dest <txch address>` or to your standard wallet address
+`m/12381/8444/2/<--dest-index>` (index 0 by default). Each silent payment
+arrives at its own one-time address; spending several of them to one address
+links them on chain to that address and to each other. The default destination
+is the same address for every coin, so the script prints a warning each time.
+To keep payments unlinked, give each coin its own `--dest` or `--dest-index`.
 
 `scanner.py` and `scan_coin.py` print the output index `k`, the label, the asset
 and the tweak of each coin they find, never a secret key. The change label (0)
