@@ -62,42 +62,6 @@ DRY_RUN_NOTICE = (
 )
 
 
-def build_coin_spend_conditions(
-    coin_index: int,
-    sage_coins: list,
-    primary_outputs: list,
-) -> list:
-    """Build the conditions list emitted by the i-th input coin.
-
-    For coin_index == 0: ``primary_outputs`` + (if N >= 2) one opcode-64
-    condition pointing at ``sage_coins[N - 1]["coin_id"]`` (closes the cycle).
-    For coin_index > 0: ``[]`` + (if N >= 2) one opcode-64 condition pointing
-    at ``sage_coins[coin_index - 1]["coin_id"]``.
-
-    The cyclic ASSERT_CONCURRENT_SPEND pattern matches Sage's
-    chia-wallet-sdk ``Relation::AssertConcurrent`` byte-for-byte: for N input
-    coins, every coin emits exactly one ``[64, predecessor_coin_id]`` with
-    coin 0 wrapping to coin N-1. See CHIP-0057 "Scanning a Block" (Pass 2 groups
-    the spends of such a cycle) and RESEARCH.md Pattern 4.
-
-    This helper is intentionally pure (no I/O, no subprocess) so the
-    emission can be unit-tested without mocking Sage RPC; see
-    tests/test_send_payment.py. The SDK now owns this binding on the live
-    build path (``sdk_adapter.build_silent_payment_send`` ->
-    ``Relation.AssertConcurrent``); this helper is retained as the topology
-    oracle the scanner round-trip tests pin against (KEEP through Phase 9).
-    """
-    N = len(sage_coins)
-    conditions = list(primary_outputs) if coin_index == 0 else []
-    if N >= 2:
-        if coin_index == 0:
-            prev_coin_id = sage_coins[N - 1]["coin_id"]
-        else:
-            prev_coin_id = sage_coins[coin_index - 1]["coin_id"]
-        conditions.append([64, prev_coin_id])  # ASSERT_CONCURRENT_SPEND
-    return conditions
-
-
 def select_coins(coin_infos: list, needed: int):
     """Pick the coins to spend: largest first, until ``needed`` mojos are covered.
 
