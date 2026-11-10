@@ -10,8 +10,9 @@ one-time derivation, and the pollution defense INTERNALLY).
 The mocked coinset dispatcher patches ``coinset.subprocess.run`` (scanner.py does
 not import subprocess — ``coinset.py`` owns the boundary) and feeds per-block
 fixture shapes. The coin marshaling delegates coin-id computation to the SDK
-(``Coin.coin_id()`` == ``make_coin_name`` SHA256), so the per-coin-id
-``get_puzzle_and_solution`` dispatch keys match.
+(``Coin.coin_id()`` == ``make_coin_name`` SHA256), so the fixtures are keyed by
+coin id as ``get_puzzle_and_solution`` answers; ``_serving_block_spends`` turns
+them into the one ``get_block_spends`` answer scanner.py asks for.
 
 Coverage:
   * single-input detection (coin_id/amount/block_height reported),
@@ -22,7 +23,10 @@ Coverage:
   * multi-input cross-index (opcode-64 concurrent-spend SCC cycle),
   * directed-SCC pollution defense (the polluter is NOT aggregated),
   * mixed same-index + cross-index in one block,
-  * sender->scanner round-trip (send_payment.build_coin_spend_conditions output).
+  * sender->scanner round-trip (the adapter's send build, in the simulator),
+  * a block is scanned whole or not at all: failed/partial lookups raise
+    BlockScanError with the resume height (TestBlockFetch,
+    TestScanBlocksStopsAtAFailedBlock).
 """
 
 import hashlib
@@ -92,6 +96,42 @@ def make_coin_name(parent_hex: str, puzzle_hash_hex: str, amount: int) -> bytes:
 
 def _strip_0x(h: str) -> str:
     return h[2:] if h.startswith("0x") else h
+
+
+def _serving_block_spends(dispatcher):
+    """Wrap a per-block fixture dispatcher so it also answers ``get_block_spends``.
+
+    scanner.py fetches a block's spends with ONE ``get_block_spends`` call. The
+    fixtures below describe a block as its removals plus a per-coin
+    ``get_puzzle_and_solution`` answer; this builds the ``block_spends`` list a
+    node would return from those two (every removal with its puzzle reveal and
+    solution), so the fixtures stay as they were. scanner.py itself must never
+    call ``get_puzzle_and_solution`` (asserted in TestBlockFetch).
+    """
+
+    def dispatch(cmd, **kwargs):
+        if cmd[3] != "get_block_spends":
+            return dispatcher(cmd, **kwargs)
+        block = json.loads(
+            dispatcher(cmd[:3] + ["get_additions_and_removals"] + cmd[4:], **kwargs).stdout
+        )
+        spends = []
+        for removal in block.get("removals", []):
+            coin = removal["coin"]
+            coin_id = make_coin_name(
+                _strip_0x(coin["parent_coin_info"]), _strip_0x(coin["puzzle_hash"]), coin["amount"]
+            )
+            solved = json.loads(
+                dispatcher(cmd[:3] + ["get_puzzle_and_solution", "0x" + coin_id.hex()], **kwargs).stdout
+            )["coin_solution"]
+            spends.append({
+                "coin": coin,
+                "puzzle_reveal": solved["puzzle_reveal"],
+                "solution": solved["solution"],
+            })
+        return mock_coinset_response({"success": True, "block_spends": spends})
+
+    return dispatch
 
 
 def _empty_labels():
@@ -227,7 +267,7 @@ class TestScanBlocksSingleInput:
                 })
             return mock_coinset_response({})
 
-        mock_run.side_effect = mock_dispatcher
+        mock_run.side_effect = _serving_block_spends(mock_dispatcher)
 
         detections = scan_blocks(
             _scan_sk_sdk, _spend_pk_sdk,
@@ -289,7 +329,7 @@ class TestScanBlocksSingleInput:
                 })
             return mock_coinset_response({})
 
-        mock_run.side_effect = mock_dispatcher
+        mock_run.side_effect = _serving_block_spends(mock_dispatcher)
 
         detections = scan_blocks(
             _scan_sk_sdk, _spend_pk_sdk,
@@ -298,9 +338,20 @@ class TestScanBlocksSingleInput:
         assert detections == []
 
     @patch("coinset.subprocess.run")
-    def test_scan_blocks_skips_coinbase(self, mock_run):
-        """Coinbase removals never trigger a puzzle/solution lookup (caller filter)."""
+    def test_scan_blocks_ignores_coinbase_additions_and_scans_a_spent_reward_coin(self, mock_run):
+        """A coinbase ADDITION (a reward coin the block creates) is not an output
+        of any spend and is ignored. A coinbase REMOVAL is a reward coin being
+        spent: it is a spend like any other, so a payment funded by it is found
+        (the per-removal scanner dropped every removal flagged coinbase)."""
         block_height = 300
+        parent = "ef" * 32
+        amount = 1_750_000_000_000
+        coin_name = make_coin_name(parent, _s0["puzzle_hash"], amount)
+        _, output_ph = create_silent_payment_outputs(
+            _s0["synthetic_sk"], [coin_name], [(_scan_pk, _spend_pk)]
+        )[0]
+        output_amount = 700
+        solution = _create_coin_solution(output_ph, output_amount).hex()
 
         def mock_dispatcher(cmd, **kwargs):
             command = cmd[3]
@@ -312,26 +363,36 @@ class TestScanBlocksSingleInput:
                 return mock_coinset_response({
                     "additions": [
                         {"coin": {"parent_coin_info": "0x" + ("ab" * 32),
-                                  "puzzle_hash": "0x" + ("cd" * 32),
+                                  "puzzle_hash": "0x" + output_ph.hex(),
                                   "amount": 100}, "coinbase": True},
+                        {"coin": {"parent_coin_info": "0x" + coin_name.hex(),
+                                  "puzzle_hash": "0x" + output_ph.hex(),
+                                  "amount": output_amount}, "coinbase": False},
                     ],
                     "removals": [
-                        {"coin": {"parent_coin_info": "0x" + ("ef" * 32),
-                                  "puzzle_hash": "0x" + ("12" * 32),
-                                  "amount": 200}, "coinbase": True},
+                        {"coin": {"parent_coin_info": "0x" + parent,
+                                  "puzzle_hash": "0x" + _s0["puzzle_hash"],
+                                  "amount": amount}, "coinbase": True},
                     ],
                 })
             elif command == "get_puzzle_and_solution":
-                raise AssertionError("get_puzzle_and_solution should not be called for coinbase")
+                return mock_coinset_response({
+                    "success": True,
+                    "coin_solution": {
+                        "puzzle_reveal": "0x" + _s0["puzzle_hex"],
+                        "solution": "0x" + solution,
+                    },
+                })
             return mock_coinset_response({})
 
-        mock_run.side_effect = mock_dispatcher
+        mock_run.side_effect = _serving_block_spends(mock_dispatcher)
 
         detections = scan_blocks(
             _scan_sk_sdk, _spend_pk_sdk,
             start_height=300, end_height=300,
         )
-        assert detections == []
+        assert [d["amount"] for d in detections] == [output_amount]
+        assert detections[0]["parent_coin_id"] == coin_name.hex()
 
     @patch("coinset.subprocess.run")
     def test_scan_blocks_empty_range(self, mock_run):
@@ -349,7 +410,7 @@ class TestScanBlocksSingleInput:
                 })
             return mock_coinset_response({})
 
-        mock_run.side_effect = mock_dispatcher
+        mock_run.side_effect = _serving_block_spends(mock_dispatcher)
 
         detections = scan_blocks(
             _scan_sk_sdk, _spend_pk_sdk,
@@ -399,7 +460,7 @@ class TestProcessBlock:
                 })
             return mock_coinset_response({})
 
-        mock_run.side_effect = mock_dispatcher
+        mock_run.side_effect = _serving_block_spends(mock_dispatcher)
 
         results = process_block(
             block_height, _scan_sk_sdk, _spend_pk_sdk, _empty_labels()
@@ -454,7 +515,7 @@ class TestProcessBlock:
                 })
             return mock_coinset_response({})
 
-        mock_run.side_effect = mock_dispatcher
+        mock_run.side_effect = _serving_block_spends(mock_dispatcher)
 
         results = process_block(block_height, _scan_sk_sdk, _spend_pk_sdk, _empty_labels())
 
@@ -571,7 +632,7 @@ class TestProcessBlockMultiInput:
                 })
             return mock_coinset_response({})
 
-        mock_run.side_effect = mock_dispatcher
+        mock_run.side_effect = _serving_block_spends(mock_dispatcher)
 
         results = process_block(
             block_height, _scan_sk_sdk, _spend_pk_sdk, _empty_labels()
@@ -637,7 +698,7 @@ class TestProcessBlockMultiInput:
                 })
             return mock_coinset_response({})
 
-        mock_run.side_effect = mock_dispatcher
+        mock_run.side_effect = _serving_block_spends(mock_dispatcher)
 
         results = process_block(
             block_height, _scan_sk_sdk, _spend_pk_sdk, _empty_labels()
@@ -723,7 +784,7 @@ class TestProcessBlockMultiInput:
                 })
             return mock_coinset_response({})
 
-        mock_run.side_effect = mock_dispatcher
+        mock_run.side_effect = _serving_block_spends(mock_dispatcher)
 
         results = process_block(
             block_height, _scan_sk_sdk, _spend_pk_sdk, _empty_labels()
@@ -813,7 +874,7 @@ class TestProcessBlockMultiInput:
                 })
             return mock_coinset_response({})
 
-        mock_run.side_effect = mock_dispatcher
+        mock_run.side_effect = _serving_block_spends(mock_dispatcher)
 
         results = process_block(
             block_height, _scan_sk_sdk, _spend_pk_sdk, _empty_labels()
@@ -839,93 +900,305 @@ class TestSenderScannerRoundtrip:
 
     @patch("coinset.subprocess.run")
     def test_sender_scanner_roundtrip_two_coin_cycle(self, mock_run):
-        """A spend bundle emitted by send_payment.build_coin_spend_conditions (the
-        actual sender helper) is detected by the SDK-backed process_block's SCC path.
+        """A two-input payment built by the sender's own build path
+        (``sdk_adapter.build_silent_payment_send``, what send_payment.py calls) is
+        accepted by the simulator and detected by process_block, with coinset
+        answered from the simulator's block.
 
-        Fails if EITHER side breaks: a non-cyclic sender pattern won't form the SCC,
-        and a broken SDK condition walker won't extract the cycle.
+        Fails if EITHER side breaks: a sender that does not bind its inputs with
+        the opcode-64 cycle forms no spend group, and a scanner that does not read
+        the cycle does not find the output.
         """
-        from send_payment import build_coin_spend_conditions
+        import chia_wallet_sdk as sdk
+        from tests.test_recipient_flow import _coinset_backed_by, _fund, _send
 
-        block_height = 1500
-        parent_0 = "e0" * 32
-        parent_1 = "e1" * 32
-        amount_0 = 1_000_000
-        amount_1 = 2_000_000
-        coin_0 = make_coin_name(parent_0, _s0["puzzle_hash"], amount_0)
-        coin_1 = make_coin_name(parent_1, _s1["puzzle_hash"], amount_1)
+        sim = sdk.Simulator()
+        address = sdk_adapter.encode_silent_payment_address(_recipient_keys)
+        output_amount = 2_500
+        height = _send(sim, address, output_amount, [_fund(sim, 0, 1_000), _fund(sim, 1, 2_000)])
+        mock_run.side_effect = _coinset_backed_by(sim, [])
 
-        outputs = create_silent_payment_outputs(
-            [_s0["synthetic_sk"], _s1["synthetic_sk"]],
-            [coin_0, coin_1],
-            [(_scan_pk, _spend_pk)],
+        detections = process_block(height, _scan_sk_sdk, _spend_pk_sdk, _empty_labels())
+
+        assert len(sim.block_spends(height)) == 2
+        assert [(d["amount"], d["k"], d["label"]) for d in detections] == [(output_amount, 0, None)]
+        assert detections[0]["block_height"] == height
+
+
+# ==========================================================================
+# A block is scanned whole or not at all
+# ==========================================================================
+
+def _two_input_block():
+    """A block with one bound two-input payment -> (fixture dict, output ph hex).
+
+    The fixture maps coinset commands to their JSON answers.
+    """
+    parent_0, parent_1 = "11" * 32, "22" * 32
+    amount_0, amount_1 = 1_000_000, 2_000_000
+    coin_0 = make_coin_name(parent_0, _s0["puzzle_hash"], amount_0)
+    coin_1 = make_coin_name(parent_1, _s1["puzzle_hash"], amount_1)
+    _, output_ph = create_silent_payment_outputs(
+        [_s0["synthetic_sk"], _s1["synthetic_sk"]], [coin_0, coin_1], [(_scan_pk, _spend_pk)]
+    )[0]
+    output_amount = 1_500_000
+    coins = [
+        {"parent_coin_info": "0x" + parent_0, "puzzle_hash": "0x" + _s0["puzzle_hash"], "amount": amount_0},
+        {"parent_coin_info": "0x" + parent_1, "puzzle_hash": "0x" + _s1["puzzle_hash"], "amount": amount_1},
+    ]
+    spends = [
+        {"coin": coins[0], "puzzle_reveal": "0x" + _s0["puzzle_hex"],
+         "solution": "0x" + _create_coin_solution(output_ph, output_amount, also_op64=coin_1).hex()},
+        {"coin": coins[1], "puzzle_reveal": "0x" + _s1["puzzle_hex"],
+         "solution": "0x" + _build_opcode_64_solution(coin_0).hex()},
+    ]
+    block = {
+        "get_block_spends": {"success": True, "block_spends": spends},
+        "get_additions_and_removals": {
+            "additions": [
+                {"coin": {"parent_coin_info": "0x" + coin_0.hex(),
+                          "puzzle_hash": "0x" + output_ph.hex(),
+                          "amount": output_amount}, "coinbase": False},
+            ],
+            "removals": [{"coin": c, "coinbase": False} for c in coins],
+        },
+    }
+    return block, output_ph.hex()
+
+
+def _fixture_dispatcher(blocks, calls=None, failures=None):
+    """coinset answered from ``blocks`` ({height: fixture}); every height in a
+    requested range is a transaction block. ``failures`` maps
+    ``(command, height)`` to a list of answers served FIRST, one per call (a
+    ``MagicMock`` answer, e.g. a non-zero exit); ``calls`` collects
+    ``(command, first arg)``."""
+    failures = {} if failures is None else failures
+
+    def dispatch(cmd, **kwargs):
+        command, args = cmd[3], cmd[4:]
+        if calls is not None:
+            calls.append((command, args[0] if args else None))
+        if command == "get_block_records":
+            start, end = int(args[0]), int(args[1])
+            pending = failures.get((command, start))
+            if pending:
+                return pending.pop(0)
+            return mock_coinset_response({"block_records": [
+                {"height": h, "timestamp": 1_700_000_000 + h if h in blocks else None}
+                for h in range(start, end)
+            ]})
+        height = int(args[0])
+        pending = failures.get((command, height))
+        if pending:
+            return pending.pop(0)
+        return mock_coinset_response(blocks[height][command])
+
+    return dispatch
+
+
+_EMPTY_BLOCK = {
+    "get_block_spends": {"success": True, "block_spends": []},
+    "get_additions_and_removals": {"additions": [], "removals": []},
+}
+
+
+@pytest.fixture
+def no_retry_wait(monkeypatch):
+    import scanner
+    monkeypatch.setattr(scanner, "RETRY_DELAY_S", 0)
+
+
+@pytest.mark.usefixtures("no_retry_wait")
+class TestBlockFetch:
+
+    @patch("coinset.subprocess.run")
+    def test_block_is_fetched_with_one_get_block_spends_call(self, mock_run):
+        """A block costs two coinset calls (its spends, its additions/removals),
+        whatever the number of spends: no per-removal get_puzzle_and_solution."""
+        block, output_ph = _two_input_block()
+        calls = []
+        mock_run.side_effect = _fixture_dispatcher({1000: block}, calls)
+
+        results = process_block(1000, _scan_sk_sdk, _spend_pk_sdk, _empty_labels())
+
+        assert [r["puzzle_hash"] for r in results] == [output_ph]
+        assert sorted(calls) == [("get_additions_and_removals", "1000"), ("get_block_spends", "1000")]
+
+    @pytest.mark.parametrize(
+        "command", ["get_block_spends", "get_additions_and_removals"]
+    )
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            mock_coinset_response({}, returncode=1),
+            mock_coinset_response({"success": False, "error": "upstream timeout"}),
+            MagicMock(returncode=0, stdout="<html>502 Bad Gateway</html>", stderr=""),
+        ],
+        ids=["non-zero-exit", "success-false", "not-json"],
+    )
+    @patch("coinset.subprocess.run")
+    def test_failed_block_lookup_raises_and_never_returns_empty(self, mock_run, answer, command):
+        """A block lookup that keeps failing raises BlockScanError naming the
+        height. The old scanner returned [] here: "no payments"."""
+        from scanner import BlockScanError
+
+        block, _ = _two_input_block()
+        calls = []
+        mock_run.side_effect = _fixture_dispatcher(
+            {1000: block}, calls, failures={(command, 1000): [answer] * 3}
         )
-        _, output_ph = outputs[0]
-        output_amount = 2_500_000
 
-        sage_coins = [
-            {"parent_coin_info": parent_0, "puzzle_hash": _s0["puzzle_hash"],
-             "amount": amount_0, "coin_id": coin_0},
-            {"parent_coin_info": parent_1, "puzzle_hash": _s1["puzzle_hash"],
-             "amount": amount_1, "coin_id": coin_1},
-        ]
-        primary_outputs = [[51, output_ph, output_amount]]
-        conditions_0 = build_coin_spend_conditions(0, sage_coins, primary_outputs)
-        conditions_1 = build_coin_spend_conditions(1, sage_coins, [])
+        with pytest.raises(BlockScanError) as exc:
+            process_block(1000, _scan_sk_sdk, _spend_pk_sdk, _empty_labels(), retries=2)
 
-        # Guard: the sender helper must emit the cyclic opcode-64 binding.
-        op64_0 = [c for c in conditions_0 if c[0] == 64]
-        op64_1 = [c for c in conditions_1 if c[0] == 64]
-        assert len(op64_0) == 1 and op64_0[0][1] == coin_1
-        assert len(op64_1) == 1 and op64_1[0][1] == coin_0
+        assert exc.value.height == 1000
+        assert "after 3 attempt(s)" in exc.value.reason
+        assert [c for c in calls if c[0] == command] == [(command, "1000")] * 3
 
-        def _serialize(conds):
-            delegated = Program.to((1, conds))
-            return b"\xff\x80\xff" + bytes(delegated) + b"\xff\x80\x80"
-
-        sol_0 = _serialize(conditions_0).hex()
-        sol_1 = _serialize(conditions_1).hex()
-        table = {
-            coin_0.hex(): (_s0["puzzle_hex"], sol_0),
-            coin_1.hex(): (_s1["puzzle_hex"], sol_1),
-        }
-
-        def mock_dispatcher(cmd, **kwargs):
-            command = cmd[3]
-            if command == "get_additions_and_removals":
-                return mock_coinset_response({
-                    "additions": [
-                        {"coin": {"parent_coin_info": "0x" + coin_0.hex(),
-                                  "puzzle_hash": "0x" + output_ph.hex(),
-                                  "amount": output_amount}, "coinbase": False},
-                    ],
-                    "removals": [
-                        {"coin": {"parent_coin_info": "0x" + parent_0,
-                                  "puzzle_hash": "0x" + _s0["puzzle_hash"],
-                                  "amount": amount_0}, "coinbase": False},
-                        {"coin": {"parent_coin_info": "0x" + parent_1,
-                                  "puzzle_hash": "0x" + _s1["puzzle_hash"],
-                                  "amount": amount_1}, "coinbase": False},
-                    ],
-                })
-            elif command == "get_puzzle_and_solution":
-                coin_hex = _strip_0x(cmd[4])
-                pz, sol = table[coin_hex]
-                return mock_coinset_response({
-                    "success": True,
-                    "coin_solution": {"puzzle_reveal": "0x" + pz, "solution": "0x" + sol},
-                })
-            return mock_coinset_response({})
-
-        mock_run.side_effect = mock_dispatcher
-
-        detections = process_block(
-            block_height, _scan_sk_sdk, _spend_pk_sdk, _empty_labels()
+    @patch("coinset.subprocess.run")
+    def test_transient_block_lookup_failure_is_retried(self, mock_run):
+        """One failed lookup followed by a good answer: the block is scanned."""
+        block, output_ph = _two_input_block()
+        mock_run.side_effect = _fixture_dispatcher(
+            {1000: block},
+            failures={("get_block_spends", 1000): [mock_coinset_response({}, returncode=1)]},
         )
-        matches = [d for d in detections if d["puzzle_hash"] == output_ph.hex()]
-        assert len(matches) == 1, (
-            f"sender<->scanner round-trip failed: expected 1 detection, got "
-            f"{len(matches)}; results: {detections}"
+
+        results = process_block(1000, _scan_sk_sdk, _spend_pk_sdk, _empty_labels(), retries=2)
+
+        assert [r["puzzle_hash"] for r in results] == [output_ph]
+
+    @pytest.mark.parametrize("drop", [0, 1], ids=["first-spend-missing", "second-spend-missing"])
+    @patch("coinset.subprocess.run")
+    def test_partial_spend_set_is_never_grouped(self, mock_run, drop):
+        """The node answers with one of the block's two spends missing. Scanning
+        what came back would form other spend groups (here: two single-input
+        groups minus one) and miss the two-input payment without a word. The
+        block is refused instead."""
+        from scanner import BlockScanError
+
+        block, _ = _two_input_block()
+        spends = list(block["get_block_spends"]["block_spends"])
+        del spends[drop]
+        block["get_block_spends"] = {"success": True, "block_spends": spends}
+        mock_run.side_effect = _fixture_dispatcher({1000: block})
+
+        with patch.object(sdk_adapter, "tweak_data_from_block_spends",
+                          side_effect=AssertionError("a partial block reached the SDK")):
+            with pytest.raises(BlockScanError) as exc:
+                process_block(1000, _scan_sk_sdk, _spend_pk_sdk, _empty_labels(), retries=0)
+
+        assert exc.value.height == 1000
+        assert "incomplete block: 1 spend(s) returned for 2 removed coin(s)" in exc.value.reason
+
+    @patch("coinset.subprocess.run")
+    def test_spend_without_solution_is_refused(self, mock_run):
+        from scanner import BlockScanError
+
+        block, _ = _two_input_block()
+        del block["get_block_spends"]["block_spends"][1]["solution"]
+        mock_run.side_effect = _fixture_dispatcher({1000: block})
+
+        with pytest.raises(BlockScanError, match="no coin, puzzle reveal or solution"):
+            process_block(1000, _scan_sk_sdk, _spend_pk_sdk, _empty_labels(), retries=0)
+
+    @patch("coinset.subprocess.run")
+    def test_sdk_failure_on_a_block_is_reported_not_swallowed(self, mock_run):
+        """An SDK raise on a fully fetched block names the block; it is not
+        retried (the same data would fail again) and not turned into []."""
+        from scanner import BlockScanError
+
+        block, _ = _two_input_block()
+        calls = []
+        mock_run.side_effect = _fixture_dispatcher({1000: block}, calls)
+
+        with patch.object(sdk_adapter, "scan_from_tweaks", side_effect=ValueError("boom")):
+            with pytest.raises(BlockScanError) as exc:
+                process_block(1000, _scan_sk_sdk, _spend_pk_sdk, _empty_labels())
+
+        assert exc.value.height == 1000 and "boom" in exc.value.reason
+        assert len(calls) == 2
+
+
+@pytest.mark.usefixtures("no_retry_wait")
+class TestScanBlocksStopsAtAFailedBlock:
+
+    @patch("coinset.subprocess.run")
+    def test_failed_block_stops_the_scan_with_the_resume_height(self, mock_run):
+        """Blocks 1000 (a payment), 1001 (lookup fails), 1002 (a payment).
+        scan_blocks returns nothing: it raises with height 1001 and the detection
+        of block 1000; block 1002 is never fetched, so it cannot be reported as
+        scanned."""
+        from scanner import BlockScanError
+
+        block, output_ph = _two_input_block()
+        calls, seen = [], []
+        mock_run.side_effect = _fixture_dispatcher(
+            {1000: block, 1001: _EMPTY_BLOCK, 1002: block},
+            calls,
+            failures={("get_block_spends", 1001): [mock_coinset_response({}, returncode=1)] * 2},
         )
-        assert matches[0]["amount"] == output_amount
-        assert matches[0]["block_height"] == block_height
+
+        with pytest.raises(BlockScanError) as exc:
+            scan_blocks(
+                _scan_sk_sdk, _spend_pk_sdk, start_height=1000, end_height=1002,
+                retries=1, on_detection=seen.append,
+            )
+
+        assert exc.value.height == 1001
+        assert [(d["block_height"], d["puzzle_hash"]) for d in exc.value.detections] == [(1000, output_ph)]
+        assert seen == exc.value.detections
+        assert not [c for c in calls if c[1] == "1002"]
+
+    @patch("coinset.subprocess.run")
+    def test_whole_range_is_returned_when_every_block_scans(self, mock_run):
+        block, _ = _two_input_block()
+        mock_run.side_effect = _fixture_dispatcher({1000: block, 1001: _EMPTY_BLOCK, 1002: block})
+
+        detections = scan_blocks(_scan_sk_sdk, _spend_pk_sdk, start_height=1000, end_height=1002)
+
+        assert [d["block_height"] for d in detections] == [1000, 1002]
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            mock_coinset_response({}, returncode=1),
+            mock_coinset_response({"success": False, "error": "rate limited"}),
+            mock_coinset_response({"block_records": [{"height": 1050, "timestamp": None}]}),
+        ],
+        ids=["non-zero-exit", "success-false", "short-answer"],
+    )
+    @patch("coinset.subprocess.run")
+    def test_failed_block_record_lookup_stops_at_the_batch_start(self, mock_run, answer):
+        """The second batch's block records cannot be read (or come back short):
+        the scan stops at that batch's first height. The old scanner took a
+        failure body for "no transaction blocks" and went on."""
+        from scanner import BlockScanError
+
+        mock_run.side_effect = _fixture_dispatcher(
+            {}, failures={("get_block_records", 1050): [answer] * 3}
+        )
+
+        with pytest.raises(BlockScanError) as exc:
+            scan_blocks(_scan_sk_sdk, _spend_pk_sdk, start_height=1000, end_height=1120)
+
+        assert exc.value.height == 1050
+        assert exc.value.detections == []
+
+    @patch("coinset.subprocess.run")
+    def test_end_defaults_to_the_peak_minus_confirmations(self, mock_run):
+        """Without an end height the scan ends ``confirmations`` below the peak."""
+        calls = []
+        fixture = _fixture_dispatcher({}, calls)
+
+        def dispatch(cmd, **kwargs):
+            if cmd[3] == "get_blockchain_state":
+                return mock_coinset_response({"success": True, "blockchain_state": {"peak": {"height": 1010}}})
+            return fixture(cmd, **kwargs)
+
+        mock_run.side_effect = dispatch
+
+        assert scan_blocks(_scan_sk_sdk, _spend_pk_sdk, start_height=1000, confirmations=4) == []
+        assert [(c, a) for c, a in calls if c == "get_block_records"] == [("get_block_records", "1000")]
+        (records_call,) = [c.args[0] for c in mock_run.call_args_list if c.args[0][3] == "get_block_records"]
+        assert records_call[4:] == ["1000", "1007"]  # [1000, 1007): through 1006 = 1010 - 4

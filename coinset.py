@@ -137,29 +137,37 @@ def get_block_records(start, end):
     """Return the ``block_records`` list for [start, end). Heights pass VERBATIM.
 
     ``start`` / ``end`` are block heights -- call() stringifies them but NEVER
-    0x-prefixes them. The get_block_records response carries no ``success`` flag,
-    so this plucks ``["block_records"]`` directly. call() already raised on a
-    non-zero return code.
+    0x-prefixes them. Mandatory: raises ``RuntimeError`` on a
+    non-zero exit (call()), on a ``success == False`` body, and on a body with no
+    ``block_records`` list. A failed read must never be taken for a range with no
+    blocks: the scanner would then report unscanned heights as scanned.
     """
     data = call("get_block_records", start, end)
-    return data.get("block_records", []) if data is not None else []
+    if not isinstance(data, dict) or data.get("success") is False:
+        raise RuntimeError(f"coinset call failed: {data}")
+    records = data.get("block_records")
+    if not isinstance(records, list):
+        raise RuntimeError(f"coinset get_block_records returned no block_records: {data}")
+    return records
 
 
 def get_additions_and_removals(height):
     """Return ``{"additions": [...], "removals": [...]}`` for a block height.
 
     ``height`` is a block height -- call() stringifies it but NEVER 0x-prefixes
-    it (no ``_hex_arg``). The get_additions_and_removals response carries no
-    ``success`` flag, so this plucks ``additions``/``removals`` directly (call()
-    already raised on a non-zero return code -- this is a mandatory getter).
+    it (no ``_hex_arg``). Mandatory: raises ``RuntimeError`` on a
+    non-zero exit (call()), on a ``success == False`` body, and on a body that
+    lacks either list. A failed read must never be taken for an empty block.
     """
     data = call("get_additions_and_removals", height)
-    if data is None:
-        return {"additions": [], "removals": []}
-    return {
-        "additions": data.get("additions", []),
-        "removals": data.get("removals", []),
-    }
+    if not isinstance(data, dict) or data.get("success") is False:
+        raise RuntimeError(f"coinset call failed: {data}")
+    additions, removals = data.get("additions"), data.get("removals")
+    if not isinstance(additions, list) or not isinstance(removals, list):
+        raise RuntimeError(
+            f"coinset get_additions_and_removals returned no additions/removals for block {height}"
+        )
+    return {"additions": additions, "removals": removals}
 
 
 def get_block_spends(height, optional=False):
@@ -173,6 +181,18 @@ def get_block_spends(height, optional=False):
     """
     data = call("get_block_spends", height, optional=optional)
     return _checked(data, "block_spends", optional)
+
+
+def get_network_info():
+    """Return the node's network info, ``{"network_name", "network_prefix", ...}``.
+
+    Mandatory (raises ``RuntimeError`` on a non-zero exit or ``success == False``).
+    Lets a script confirm which network a ``--node`` / ``--local`` endpoint serves.
+    """
+    data = call("get_network_info")
+    if not isinstance(data, dict) or not data.get("success"):
+        raise RuntimeError(f"coinset call failed: {data}")
+    return data
 
 
 def get_all_mempool_tx_ids():

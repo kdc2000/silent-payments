@@ -412,6 +412,22 @@ def _coinset_backed_by(sim, pushed: list):
                 "puzzle_reveal": _hex(coin_spend.puzzle_reveal),
                 "solution": _hex(coin_spend.solution),
             }})
+        if command == "get_block_spends":
+            return reply({"success": True, "block_spends": [
+                {
+                    "coin": _coin_json(cs.coin),
+                    "puzzle_reveal": _hex(cs.puzzle_reveal),
+                    "solution": _hex(cs.solution),
+                }
+                for cs in sim.block_spends(int(args[0]))
+            ]})
+        if command == "get_coin_records_by_puzzle_hash":
+            return reply({"success": True, "coin_records": [
+                {"coin": _coin_json(state.coin), "spent": state.spent_height is not None, "coinbase": False}
+                for state in sim.lookup_puzzle_hashes([bytes.fromhex(args[0][2:])], False)
+            ]})
+        if command == "get_network_info":
+            return reply({"success": True, "network_name": "testnet11", "network_prefix": "txch"})
         if command == "get_blockchain_state":
             return reply({"success": True, "blockchain_state": {"peak": {"height": sim.height() - 1}}})
         if command == "get_block_records":
@@ -571,7 +587,7 @@ def test_scanner_script_watch_only(capsys):
     height, record = _paid_coin(sim, keys)
 
     argv = [
-        "-s", str(height), "-e", str(height),
+        "-s", str(height), "-e", str(height), "--confirmations", "0",
         "--scan-key", keys.scan_sk().to_bytes().hex(),
         "--spend-key", "0x" + keys.spend_pk().to_bytes().hex(),
         sdk_adapter.encode_silent_payment_address(keys),
@@ -607,7 +623,7 @@ def test_scanner_script_mnemonic_modes(legacy, capsys):
     )
     height, record = _paid_coin(sim, paid_keys)
 
-    argv = ["-s", str(height), "-e", str(height)] + (["--legacy-keys"] if legacy else [])
+    argv = ["-s", str(height), "-e", str(height), "--confirmations", "0"] + (["--legacy-keys"] if legacy else [])
     with mock.patch.object(scanner, "load_mnemonic", return_value=RECIPIENT):
         _run_main(scanner, argv, sim)
     out, err = capsys.readouterr()
@@ -616,7 +632,7 @@ def test_scanner_script_mnemonic_modes(legacy, capsys):
     assert (sdk_adapter.LEGACY_KEYS_WARNING in err) == legacy
 
     # The other derivation finds nothing in the same block.
-    other_argv = ["-s", str(height), "-e", str(height)] + ([] if legacy else ["--legacy-keys"])
+    other_argv = ["-s", str(height), "-e", str(height), "--confirmations", "0"] + ([] if legacy else ["--legacy-keys"])
     with mock.patch.object(scanner, "load_mnemonic", return_value=RECIPIENT):
         _run_main(scanner, other_argv, sim)
     out, err = capsys.readouterr()
@@ -633,8 +649,15 @@ def test_scanner_script_mnemonic_modes(legacy, capsys):
         ["-s", "1", "--scan-key", "00" * 32, "--spend-key", "PK"],              # zero scan key
         ["-s", "1", "--scan-key", "11" * 32, "--spend-key", "PK", "--legacy-keys"],
         ["-s", "1", "--scan-key", "11" * 32, "--spend-key", "PK", "-f", "keyfile.txt"],
+        ["-s", "1", "--scan-key", "11" * 32, "--scan-key-file", "scan.key", "--spend-key", "PK"],
+        ["-s", "1", "--scan-key-file", "/nonexistent/scan.key", "--spend-key", "PK"],
+        ["-s", "1", "--scan-key-file", "scan.key"],
+        ["-s", "1", "--confirmations", "-1", "-f", "keyfile.txt"],
+        ["-s", "1", "--node", "https://node:8555", "--local", "-f", "keyfile.txt"],
     ],
-    ids=["scan-only", "spend-only", "identity-spend-pk", "zero-scan-sk", "with-legacy", "with-file"],
+    ids=["scan-only", "spend-only", "identity-spend-pk", "zero-scan-sk", "with-legacy", "with-file",
+         "scan-key-twice", "unreadable-scan-key-file", "scan-key-file-only", "negative-confirmations",
+         "node-and-local"],
 )
 def test_scanner_script_rejects_bad_watch_only_arguments(argv, capsys):
     """Incomplete, invalid or contradictory watch-only arguments exit with a usage
@@ -649,6 +672,157 @@ def test_scanner_script_rejects_bad_watch_only_arguments(argv, capsys):
     assert exc.value.code == 2
     assert run.call_count == 0
     capsys.readouterr()
+
+
+# --------------------------------------------------------------------------
+# scanner.py: a block is scanned whole or the scan stops; confirmations; network
+# --------------------------------------------------------------------------
+
+def _run_main_with(module, argv, dispatch):
+    """Run a script's main() with argv and ``dispatch`` as coinset's subprocess.run."""
+    with mock.patch("coinset.subprocess.run", side_effect=dispatch) as run, \
+            mock.patch.object(coinset, "BASE_ARGS", ["-t"]), \
+            mock.patch.object(sys, "argv", [module.__name__ + ".py", *argv]):
+        module.main()
+    return run
+
+
+def _failing(dispatch, command, first_arg, calls=None):
+    """``dispatch`` with ``command <first_arg>`` (any arguments when
+    ``first_arg`` is None) always exiting non-zero."""
+
+    def wrapped(cmd, **kwargs):
+        at = cmd.index("-r")
+        name, args = cmd[at + 1], cmd[at + 2:]
+        if calls is not None:
+            calls.append((name, *args[:1]))
+        if name == command and (first_arg is None or args[:1] == [str(first_arg)]):
+            return mock.Mock(returncode=1, stdout="", stderr="502 Bad Gateway")
+        return dispatch(cmd, **kwargs)
+
+    return wrapped
+
+
+def test_scanner_script_stops_at_a_block_it_cannot_fetch(capsys, monkeypatch):
+    """Two blocks each hold a payment; the second block's spends cannot be
+    fetched. scanner.py prints the first payment, says the second block and later
+    were NOT scanned and how to resume, and exits 1 — it does not print a
+    "Found" summary for the range."""
+    monkeypatch.setattr(scanner, "RETRY_DELAY_S", 0)
+    sim = sdk.Simulator()
+    keys = sdk_adapter.keys_from_mnemonic(RECIPIENT)
+    first_height, first = _paid_coin(sim, keys)
+    second_height, second = _paid_coin(sim, keys)
+    assert second_height > first_height
+
+    calls = []
+    dispatch = _failing(_coinset_backed_by(sim, []), "get_block_spends", second_height, calls)
+    argv = ["-s", str(first_height), "-e", str(second_height), "--confirmations", "0", "--retries", "1"]
+    with mock.patch.object(scanner, "load_mnemonic", return_value=RECIPIENT):
+        with pytest.raises(SystemExit) as exc:
+            _run_main_with(scanner, argv, dispatch)
+    out, err = capsys.readouterr()
+
+    assert exc.value.code == 1
+    assert f"Coin ID:      {first['coin_id']}" in out
+    assert second["coin_id"] not in out
+    assert f"ERROR: scan stopped at block {second_height}:" in err
+    assert "502 Bad Gateway" in err
+    assert f"Blocks {first_height}-{second_height - 1} were scanned completely: 1 silent payment(s) found" in err
+    assert f"Blocks {second_height}-{second_height} were NOT scanned. Resume with: -s {second_height}" in err
+    assert "Found " not in err
+    assert calls.count(("get_block_spends", str(second_height))) == 2  # one retry
+    assert not [c for c in calls if c[0] == "get_puzzle_and_solution"]
+
+    # Resuming at the named height, with the node answering again, finds the rest.
+    with mock.patch.object(scanner, "load_mnemonic", return_value=RECIPIENT):
+        _run_main(scanner, ["-s", str(second_height), "-e", str(second_height), "--confirmations", "0"], sim)
+    out, err = capsys.readouterr()
+    assert f"Coin ID:      {second['coin_id']}" in out
+    assert f"Found 1 silent payment(s): blocks {second_height}-{second_height} scanned completely." in err
+
+
+def test_scanner_script_stops_below_the_peak_by_default(capsys):
+    """By default the scan ends 6 blocks below the peak: a payment in the peak
+    block is not reported yet, -e cannot reach above that height, and the script
+    says so. --confirmations 2 with the peak two blocks on scans it."""
+    assert scanner.DEFAULT_CONFIRMATIONS == 6
+    sim = sdk.Simulator()
+    keys = sdk_adapter.keys_from_mnemonic(RECIPIENT)
+    height, record = _paid_coin(sim, keys)
+    peak = sim.height() - 1
+
+    calls = []
+    dispatch = _failing(_coinset_backed_by(sim, []), "never", None, calls)
+    with mock.patch.object(scanner, "load_mnemonic", return_value=RECIPIENT):
+        _run_main_with(scanner, ["-s", str(height), "-e", str(height)], dispatch)
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert f"Peak:     {peak}; scanning stops at {peak - 6} (6 confirmation(s))" in err
+    assert f"--end {height} is above {peak - 6}" in err and "NOT scanned" in err
+    assert f"Nothing to scan: start height {height} is above {peak - 6}. Resume later with: -s {height}" in err
+    assert not [c for c in calls if c[0] in ("get_block_spends", "get_block_records")]
+
+    _paid_coin(sim, keys)
+    _paid_coin(sim, keys)
+    assert sim.height() - 1 - 2 >= height
+    with mock.patch.object(scanner, "load_mnemonic", return_value=RECIPIENT):
+        _run_main(scanner, ["-s", str(height), "--confirmations", "2"], sim)
+    out, err = capsys.readouterr()
+    assert f"Coin ID:      {record['coin_id']}" in out
+    end = sim.height() - 1 - 2
+    assert f"Found 1 silent payment(s): blocks {height}-{end} scanned completely." in err
+    assert f"Continue later with: -s {end + 1}" in err
+
+
+def test_scanner_script_prints_the_network_and_checks_a_named_node(capsys):
+    """The default endpoint is announced as testnet11. --node replaces the
+    testnet flag, so the node is asked which network it serves: testnet11 is
+    printed and scanned, anything else is refused before any block lookup."""
+    sim = sdk.Simulator()
+    keys = sdk_adapter.keys_from_mnemonic(RECIPIENT)
+    height, record = _paid_coin(sim, keys)
+    base = ["-s", str(height), "-e", str(height), "--confirmations", "0"]
+
+    with mock.patch.object(scanner, "load_mnemonic", return_value=RECIPIENT):
+        _run_main(scanner, base, sim)
+    _out, err = capsys.readouterr()
+    assert "Network:  testnet11 (hosted coinset API, coinset -t)" in err
+
+    with mock.patch.object(scanner, "load_mnemonic", return_value=RECIPIENT):
+        run = _run_main_with(scanner, base + ["--node", "https://node:8555"], _coinset_backed_by(sim, []))
+    out, err = capsys.readouterr()
+    assert "Network:  testnet11 (full node API https://node:8555)" in err
+    assert f"Coin ID:      {record['coin_id']}" in out
+    assert all(c.args[0][:4] == ["coinset", "--api", "https://node:8555", "-r"] for c in run.call_args_list)
+    assert run.call_args_list[0].args[0][4] == "get_network_info"
+
+    calls = []
+    inner = _coinset_backed_by(sim, [])
+
+    def mainnet(cmd, **kwargs):
+        calls.append(cmd[cmd.index("-r") + 1])
+        if "get_network_info" in cmd:
+            return mock.Mock(returncode=0, stderr="", stdout=json.dumps(
+                {"success": True, "network_name": "mainnet", "network_prefix": "xch"}))
+        return inner(cmd, **kwargs)
+
+    for endpoint in (["--node", "https://node:8555"], ["--local"]):
+        calls.clear()
+        with mock.patch.object(scanner, "load_mnemonic", return_value=RECIPIENT):
+            with pytest.raises(SystemExit) as exc:
+                _run_main_with(scanner, base + endpoint, mainnet)
+        out, err = capsys.readouterr()
+        assert exc.value.code == 1
+        assert "serves 'mainnet'. Nothing was scanned." in err
+        assert out == "" and calls == ["get_network_info"]
+
+    # A node that cannot say which network it serves is not scanned either.
+    with mock.patch.object(scanner, "load_mnemonic", return_value=RECIPIENT):
+        with pytest.raises(SystemExit) as exc:
+            _run_main_with(scanner, base + ["--local"], _failing(inner, "get_network_info", None))
+    assert exc.value.code == 1
+    assert "could not ask the local full node (coinset --local) which network it serves" in capsys.readouterr().err
 
 
 def test_legacy_flag_exists_only_on_the_three_recipient_scripts():

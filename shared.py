@@ -6,6 +6,7 @@ keys, one-time puzzle hashes, scanning) lives in the chia-wallet-sdk and is
 consumed via sdk_adapter.py. What remains here is pure-Python + hashlib glue
 with no BLS crypto and no chia_rs / chia_puzzles_py imports:
   - load_mnemonic: read a mnemonic from -f file, positional args, or prompt.
+  - warn_secret_on_argv: the stderr warning for a secret given on the command line.
   - bech32m address encoding (puzzle_hash_to_address).
   - silent-payment address encode/decode (encode/decode_silent_payment_address):
     a bytes-in/bytes-out wrapper that DELEGATES to the SDK codec through
@@ -48,6 +49,21 @@ def load_mnemonic(args: list[str], prompt: str = "Enter mnemonic: ") -> str:
         return " ".join(args).strip()
     else:
         return getpass.getpass(prompt).strip()
+
+
+def warn_secret_on_argv(what: str, alternative: str) -> None:
+    """Warn (stderr) that a secret was given as a command-line argument.
+
+    Command-line arguments can be read by other processes on the machine (``ps``,
+    ``/proc``) and are saved in shell history. The scripts still accept them for
+    compatibility; ``alternative`` names the way that keeps the secret off argv.
+    """
+    print(
+        f"WARNING: {what} was passed on the command line, where other processes "
+        f"can read it and where the shell saves it in its history. Use "
+        f"{alternative} instead.",
+        file=sys.stderr,
+    )
 
 
 # --- Bech32m address encoding ---

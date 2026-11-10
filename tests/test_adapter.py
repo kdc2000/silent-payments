@@ -314,3 +314,20 @@ def test_coinset_height_args_not_prefixed():
         called = m.call_args[0][0]  # the argv list
         assert "100" in called and "200" in called
         assert "0x100" not in called and "0x200" not in called
+
+
+# ---------------------------------------------------------------------------
+# Safety guards on the example scripts (static)
+# ---------------------------------------------------------------------------
+
+def test_scanner_never_swallows_a_block_failure():
+    """scanner.py has no path that turns a failed lookup or SDK error into "no
+    payments": no ``return []`` under an ``except``, no optional (soft-fail)
+    coinset lookup, and no per-removal ``get_puzzle_and_solution`` fetch whose
+    failure could drop one spend from the block."""
+    source = (REPO / "scanner.py").read_text()
+    assert not re.search(r"except[^\n]*:\s*\n\s*return \[\]", source)
+    assert not re.search(r"except[^\n]*:\s*\n\s*(continue|pass)\b", source)
+    assert "optional=True" not in source
+    assert "get_puzzle_and_solution(" not in source
+    assert "coinset.get_block_spends(" in source
