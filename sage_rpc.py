@@ -63,18 +63,25 @@ class _PinnedServerCertAdapter(HTTPAdapter):
     def __init__(self, cert_path: str):
         self._cert_path = cert_path
         self._pinned = False
+        self._pool_args = None
         super().__init__()
 
-    def send(self, request, **kwargs):
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        # Remember the pool settings so send() can rebuild the pool with the pin.
+        self._pool_args = (connections, maxsize, block)
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+    def send(self, request, *args, **kwargs):
         if not self._pinned:
+            connections, maxsize, block = self._pool_args
             self.init_poolmanager(
-                self._pool_connections,
-                self._pool_maxsize,
-                block=self._pool_block,
+                connections,
+                maxsize,
+                block=block,
                 assert_fingerprint=certificate_fingerprint(self._cert_path),
             )
             self._pinned = True
-        return super().send(request, **kwargs)
+        return super().send(request, *args, **kwargs)
 
 
 class SageRPC:
