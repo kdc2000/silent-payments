@@ -82,7 +82,8 @@
         "detections_without_wrapper_list": [
           "59fc44b4c1620bb4f098bc26dbf48c5108344c3f80e23558ce1056dad22fd845"
         ],
-        "not_detected": []
+        "not_detected": [],
+        "not_accepted": []
       }
     },
     {
@@ -230,7 +231,8 @@
           "e7d3dc8195c8844284ca4a2c5e89ea2eea5741b9870210bd54fb664d27f373e1",
           "c80adab24c6d3e336e0acd928d3ad94ab4a2a4cc0b68eed7e5059fd065382328"
         ],
-        "not_detected": []
+        "not_detected": [],
+        "not_accepted": []
       }
     },
     {
@@ -362,7 +364,8 @@
         "detections_without_wrapper_list": [
           "6babd2a2cfefe9c0232c4056936e5dc90590919db5cbd470edefb5ff0f7ef798"
         ],
-        "not_detected": []
+        "not_detected": [],
+        "not_accepted": []
       }
     },
     {
@@ -537,7 +540,8 @@
         "detections_without_wrapper_list": [
           "54fbec6f5e4cae593f42deffe2d4cd1aec4cd4fe2bad309be7a73ad880706466"
         ],
-        "not_detected": []
+        "not_detected": [],
+        "not_accepted": []
       }
     },
     {
@@ -688,7 +692,8 @@
             "coin_id": "6a1a639ceb80d4f817a123447abba16eb6104e38f6c887ff9c12b267b7f05af2",
             "mistake": "letting a spend that is not eligible bind the eligible coins on either side of it"
           }
-        ]
+        ],
+        "not_accepted": []
       }
     },
     {
@@ -832,7 +837,8 @@
         "detections_without_wrapper_list": [
           "73b9407f97781c65ff3658fad27cff88e801363f10b2c7970901fc9c528c7854"
         ],
-        "not_detected": []
+        "not_detected": [],
+        "not_accepted": []
       }
     },
     {
@@ -926,7 +932,8 @@
           }
         ],
         "detections_without_wrapper_list": [],
-        "not_detected": []
+        "not_detected": [],
+        "not_accepted": []
       }
     },
     {
@@ -1091,7 +1098,8 @@
           }
         ],
         "detections_without_wrapper_list": [],
-        "not_detected": []
+        "not_detected": [],
+        "not_accepted": []
       }
     },
     {
@@ -1185,7 +1193,8 @@
           }
         ],
         "detections_without_wrapper_list": [],
-        "not_detected": []
+        "not_detected": [],
+        "not_accepted": []
       }
     },
     {
@@ -1249,7 +1258,8 @@
             "coin_id": "85e450a7b2fa93d4e3450abe08e725a03b5d15114aa19eeb44ea42f6977a9343",
             "mistake": "treating a spend through the issuer's hidden path as the holder's spend"
           }
-        ]
+        ],
+        "not_accepted": []
       }
     },
     {
@@ -1301,7 +1311,8 @@
         "tweak_points": [],
         "detections": [],
         "detections_without_wrapper_list": [],
-        "not_detected": []
+        "not_detected": [],
+        "not_accepted": []
       }
     },
     {
@@ -1353,7 +1364,8 @@
         "tweak_points": [],
         "detections": [],
         "detections_without_wrapper_list": [],
-        "not_detected": []
+        "not_detected": [],
+        "not_accepted": []
       }
     },
     {
@@ -1582,7 +1594,176 @@
           }
         ],
         "detections_without_wrapper_list": [],
-        "not_detected": []
+        "not_detected": [],
+        "not_accepted": []
+      }
+    },
+    {
+      "name": "counterfeit_cat_output",
+      "description": "A CAT coin, spent alone, pays the recipient a CAT output at k = 0. In the same block an XCH coin, spent alone, creates a coin with puzzle hash wrap(W, h), where W is that asset's wrapper and h is the one-time puzzle hash of the XCH coin's own group at k = 0, and an XCH output at k = 1. The coin created by the XCH coin is not a CAT: no cat_v2 spend created it. A scanner matches it at k = 0 under W and goes on to k = 1, where it finds the XCH output; a wallet does not accept it as received (not_accepted). The CAT output of the CAT coin is accepted. With an empty wrapper list nothing is found.",
+      "recipient": {
+        "scan_sk": "132567e4dec19a4f50d9e9a549f16283dfb5aa4ad1ffdb6a505fcfcc56a690f6",
+        "scan_pk": "a04f404bfbfdc9311736899fe32d2275bb007814510c3523529487ad7573607573ade20d31c75107b40331fff79ac896",
+        "spend_pk": "8afc580192f44fab624f613369f792eff3220ea3ca822eb839ab2c9309e527dbf6f31e22e0831ba5088c952625a75c74",
+        "labels": [
+          1
+        ]
+      },
+      "removals": [
+        {
+          "coin": {
+            "parent_coin_info": "ff11b02a7cffbeeee2657bb8413dcb8bbb3441068841b51576c60b4b55b98cee",
+            "puzzle_hash": "e2d1478ae74e49f14d47bf6720836cdcd8cdd0753457df6b3716d5da40aa2872",
+            "amount": 2000
+          },
+          "coin_id": "add2a2ad4d51e99302df41aca3fb2d6db9e10cea954af6fd7195068b4718ca78",
+          "puzzle_reveal": "ff02ffff01ff02ffff01ff02ff5effff04ff02ffff04ffff04ff05ffff04ffff0bff34ff0580ffff04ff0bff80808080ffff04ffff02ff17ff2f80ffff04ff5fffff04ffff02ff2effff04ff02ffff04ff17ff80808080ffff04ffff02ff2affff04ff02ffff04ff82027fffff04ff82057fffff04ff820b7fff808080808080ffff04ff81bfffff04ff82017fffff04ff8202ffffff04ff8205ffffff04ff820bffff80808080808080808080808080ffff04ffff01ffffffff3d46ff02ff333cffff0401ff01ff81cb02ffffff20ff02ffff03ff05ffff01ff02ff32ffff04ff02ffff04ff0dffff04ffff0bff7cffff0bff34ff2480ffff0bff7cffff0bff7cffff0bff34ff2c80ff0980ffff0bff7cff0bffff0bff34ff8080808080ff8080808080ffff010b80ff0180ffff02ffff03ffff22ffff09ffff0dff0580ff2280ffff09ffff0dff0b80ff2280ffff15ff17ffff0181ff8080ffff01ff0bff05ff0bff1780ffff01ff088080ff0180ffff02ffff03ff0bffff01ff02ffff03ffff09ffff02ff2effff04ff02ffff04ff13ff80808080ff820b9f80ffff01ff02ff56ffff04ff02ffff04ffff02ff13ffff04ff5fffff04ff17ffff04ff2fffff04ff81bfffff04ff82017fffff04ff1bff8080808080808080ffff04ff82017fff8080808080ffff01ff088080ff0180ffff01ff02ffff03ff17ffff01ff02ffff03ffff20ff81bf80ffff0182017fffff01ff088080ff0180ffff01ff088080ff018080ff0180ff04ffff04ff05ff2780ffff04ffff10ff0bff5780ff778080ffffff02ffff03ff05ffff01ff02ffff03ffff09ffff02ffff03ffff09ff11ff5880ffff0159ff8080ff0180ffff01818f80ffff01ff02ff26ffff04ff02ffff04ff0dffff04ff0bffff04ffff04ff81b9ff82017980ff808080808080ffff01ff02ff7affff04ff02ffff04ffff02ffff03ffff09ff11ff5880ffff01ff04ff58ffff04ffff02ff76ffff04ff02ffff04ff13ffff04ff29ffff04ffff0bff34ff5b80ffff04ff2bff80808080808080ff398080ffff01ff02ffff03ffff09ff11ff7880ffff01ff02ffff03ffff20ffff02ffff03ffff09ffff0121ffff0dff298080ffff01ff02ffff03ffff09ffff0cff29ff80ff3480ff5c80ffff01ff0101ff8080ff0180ff8080ff018080ffff0109ffff01ff088080ff0180ffff010980ff018080ff0180ffff04ffff02ffff03ffff09ff11ff5880ffff0159ff8080ff0180ffff04ffff02ff26ffff04ff02ffff04ff0dffff04ff0bffff04ff17ff808080808080ff80808080808080ff0180ffff01ff04ff80ffff04ff80ff17808080ff0180ffff02ffff03ff05ffff01ff04ff09ffff02ff56ffff04ff02ffff04ff0dffff04ff0bff808080808080ffff010b80ff0180ff0bff7cffff0bff34ff2880ffff0bff7cffff0bff7cffff0bff34ff2c80ff0580ffff0bff7cffff02ff32ffff04ff02ffff04ff07ffff04ffff0bff34ff3480ff8080808080ffff0bff34ff8080808080ffff02ffff03ffff07ff0580ffff01ff0bffff0102ffff02ff2effff04ff02ffff04ff09ff80808080ffff02ff2effff04ff02ffff04ff0dff8080808080ffff01ff0bffff0101ff058080ff0180ffff04ffff04ff30ffff04ff5fff808080ffff02ff7effff04ff02ffff04ffff04ffff04ff2fff0580ffff04ff5fff82017f8080ffff04ffff02ff26ffff04ff02ffff04ff0bffff04ff05ffff01ff808080808080ffff04ff17ffff04ff81bfffff04ff82017fffff04ffff02ff2affff04ff02ffff04ff8204ffffff04ffff02ff76ffff04ff02ffff04ff09ffff04ff820affffff04ffff0bff34ff2d80ffff04ff15ff80808080808080ffff04ff8216ffff808080808080ffff04ff8205ffffff04ff820bffff808080808080808080808080ff02ff5affff04ff02ffff04ff5fffff04ff3bffff04ffff02ffff03ff17ffff01ff09ff2dffff02ff2affff04ff02ffff04ff27ffff04ffff02ff76ffff04ff02ffff04ff29ffff04ff57ffff04ffff0bff34ff81b980ffff04ff59ff80808080808080ffff04ff81b7ff80808080808080ff8080ff0180ffff04ff17ffff04ff05ffff04ff8202ffffff04ffff04ffff04ff78ffff04ffff0eff5cffff02ff2effff04ff02ffff04ffff04ff2fffff04ff82017fff808080ff8080808080ff808080ffff04ffff04ff20ffff04ffff0bff81bfff5cffff02ff2effff04ff02ffff04ffff04ff15ffff04ffff10ff82017fffff11ff8202dfff2b80ff8202ff80ff808080ff8080808080ff808080ff138080ff80808080808080808080ff018080ffff04ffff01a037bef360ee858133b69d595a906dc45d01af50379dad515eb9518abb7c1d2a7affff04ffff01a05def2524b4b3d71371580b6f8e8907cb15be392f0d43e2895091d59452e361c5ffff04ffff01ff02ffff01ff02ffff01ff02ffff03ff0bffff01ff02ffff03ffff09ff05ffff1dff0bffff1effff0bff0bffff02ff06ffff04ff02ffff04ff17ff8080808080808080ffff01ff02ff17ff2f80ffff01ff088080ff0180ffff01ff04ffff04ff04ffff04ff05ffff04ffff02ff06ffff04ff02ffff04ff17ff80808080ff80808080ffff02ff17ff2f808080ff0180ffff04ffff01ff32ff02ffff03ffff07ff0580ffff01ff0bffff0102ffff02ff06ffff04ff02ffff04ff09ff80808080ffff02ff06ffff04ff02ffff04ff0dff8080808080ffff01ff0bffff0101ff058080ff0180ff018080ffff04ffff01b09215614fd1e7c447038863964e2933c99589521c324e6529655099ae24710939e042a3207edcb6e1a5f7b2e8fd306af9ff018080ff0180808080",
+          "solution": "ffff80ffff01ffff33ffa0e19726375002515017eaf5060557d118767e52031b60d40889946dc39df23f72ff820190ffffa0e19726375002515017eaf5060557d118767e52031b60d40889946dc39df23f728080ffff33ffa0792931431ba2976e36e3abc0b35c811948536bcf77f39a8d99ec2a15af0e84bcff820640ffffa0792931431ba2976e36e3abc0b35c811948536bcf77f39a8d99ec2a15af0e84bc808080ff8080ffffa0973279abde52595c88f69d441f1b4efce1a6108ec9132fb5fcec0d331ba95a0effa0d6e6e7e3c6b5211dcd20c54e0f1e38ee38bc9ce36af2e37191569f7412ae8624ff82270f80ffa0add2a2ad4d51e99302df41aca3fb2d6db9e10cea954af6fd7195068b4718ca78ffffa0ff11b02a7cffbeeee2657bb8413dcb8bbb3441068841b51576c60b4b55b98ceeffa0e2d1478ae74e49f14d47bf6720836cdcd8cdd0753457df6b3716d5da40aa2872ff8207d080ffffa0ff11b02a7cffbeeee2657bb8413dcb8bbb3441068841b51576c60b4b55b98ceeffa042f3378dd59e133f2c8c21b81ae053a0236f68cc8d41a939c4e0eb42ed81bad0ff8207d080ff80ff8080"
+        },
+        {
+          "coin": {
+            "parent_coin_info": "e4be71028c88963dbae8250f0e5c765c4816168cb361d27d3565045b56c30245",
+            "puzzle_hash": "792931431ba2976e36e3abc0b35c811948536bcf77f39a8d99ec2a15af0e84bc",
+            "amount": 1000000
+          },
+          "coin_id": "efecea7056145d7b255390cdd9536b5940f0d53c6982d28a2416785db8f1060c",
+          "puzzle_reveal": "ff02ffff01ff02ffff01ff02ffff03ff0bffff01ff02ffff03ffff09ff05ffff1dff0bffff1effff0bff0bffff02ff06ffff04ff02ffff04ff17ff8080808080808080ffff01ff02ff17ff2f80ffff01ff088080ff0180ffff01ff04ffff04ff04ffff04ff05ffff04ffff02ff06ffff04ff02ffff04ff17ff80808080ff80808080ffff02ff17ff2f808080ff0180ffff04ffff01ff32ff02ffff03ffff07ff0580ffff01ff0bffff0102ffff02ff06ffff04ff02ffff04ff09ff80808080ffff02ff06ffff04ff02ffff04ff0dff8080808080ffff01ff0bffff0101ff058080ff0180ff018080ffff04ffff01b08d9a5ed9c9b1a58476b07262007c636d775f2a33f0533737f3b3b0eaf99a8c0c51b3f2d87dc03a657e07f1828ab760faff018080",
+          "solution": "ff80ffff01ffff33ffa0a82643db8549e74ff5c07ecaccdf91bf57d1ec09561bdab62b350e7eb20c3df5ff82019080ffff33ffa05ec3e1551e7f6f08404f035025971a5631c1bbfdcc642bbef13483115377b528ff830493e080ffff33ffa0792931431ba2976e36e3abc0b35c811948536bcf77f39a8d99ec2a15af0e84bcff830aa8e88080ff8080"
+        }
+      ],
+      "additions": [
+        {
+          "parent_coin_info": "add2a2ad4d51e99302df41aca3fb2d6db9e10cea954af6fd7195068b4718ca78",
+          "puzzle_hash": "c58a9a0cd85f67836f902af4c518b04d8d0ff83b5e4a9b95f37065e9118a6411",
+          "amount": 400,
+          "coin_id": "cacb7fd587d0a91beaacca48e872c5595eef1d35f83ce1a0076cd947b4f9f9be"
+        },
+        {
+          "parent_coin_info": "add2a2ad4d51e99302df41aca3fb2d6db9e10cea954af6fd7195068b4718ca78",
+          "puzzle_hash": "7652da402d48f8febe51225f270ecbe011d8fedf81e029d8fd5b117f0158d1a6",
+          "amount": 1600,
+          "coin_id": "0b969bf81ab3c4007d8c429bf682bfd6cb081684fb7119e1f7916b7db4240b91"
+        },
+        {
+          "parent_coin_info": "efecea7056145d7b255390cdd9536b5940f0d53c6982d28a2416785db8f1060c",
+          "puzzle_hash": "a82643db8549e74ff5c07ecaccdf91bf57d1ec09561bdab62b350e7eb20c3df5",
+          "amount": 400,
+          "coin_id": "737e674abc42fa6d5f00aa11d70b407cb12f588c4940dc17761097ea17b10600"
+        },
+        {
+          "parent_coin_info": "efecea7056145d7b255390cdd9536b5940f0d53c6982d28a2416785db8f1060c",
+          "puzzle_hash": "5ec3e1551e7f6f08404f035025971a5631c1bbfdcc642bbef13483115377b528",
+          "amount": 300000,
+          "coin_id": "427a29a0459edb34479fe13c3623311c2337f421750bc3ed60928a2d21885198"
+        },
+        {
+          "parent_coin_info": "efecea7056145d7b255390cdd9536b5940f0d53c6982d28a2416785db8f1060c",
+          "puzzle_hash": "792931431ba2976e36e3abc0b35c811948536bcf77f39a8d99ec2a15af0e84bc",
+          "amount": 698600,
+          "coin_id": "5089de31df4d54abc0526fefde781deae265ef16493161dad1ad607cafbaaea4"
+        }
+      ],
+      "expected": {
+        "spends": [
+          {
+            "coin_id": "add2a2ad4d51e99302df41aca3fb2d6db9e10cea954af6fd7195068b4718ca78",
+            "runs": true,
+            "eligible": true,
+            "key": "9215614fd1e7c447038863964e2933c99589521c324e6529655099ae24710939e042a3207edcb6e1a5f7b2e8fd306af9",
+            "wrapper": {
+              "asset_id": "5def2524b4b3d71371580b6f8e8907cb15be392f0d43e2895091d59452e361c5",
+              "hidden_puzzle_hash": null
+            },
+            "cat_wrapper": {
+              "asset_id": "5def2524b4b3d71371580b6f8e8907cb15be392f0d43e2895091d59452e361c5",
+              "hidden_puzzle_hash": null
+            }
+          },
+          {
+            "coin_id": "efecea7056145d7b255390cdd9536b5940f0d53c6982d28a2416785db8f1060c",
+            "runs": true,
+            "eligible": true,
+            "key": "8d9a5ed9c9b1a58476b07262007c636d775f2a33f0533737f3b3b0eaf99a8c0c51b3f2d87dc03a657e07f1828ab760fa",
+            "wrapper": null,
+            "cat_wrapper": null
+          }
+        ],
+        "wrapper_list": [
+          {
+            "asset_id": "5def2524b4b3d71371580b6f8e8907cb15be392f0d43e2895091d59452e361c5",
+            "hidden_puzzle_hash": null
+          }
+        ],
+        "edges": [],
+        "groups": [
+          {
+            "coin_ids": [
+              "add2a2ad4d51e99302df41aca3fb2d6db9e10cea954af6fd7195068b4718ca78"
+            ],
+            "a_sum": "9215614fd1e7c447038863964e2933c99589521c324e6529655099ae24710939e042a3207edcb6e1a5f7b2e8fd306af9",
+            "coin_id_l": "add2a2ad4d51e99302df41aca3fb2d6db9e10cea954af6fd7195068b4718ca78",
+            "input_hash": "273c70f38734f7ac0381f4e29bf211e336f6d2c64595e2ddae4da0ee180f33cf",
+            "tweak_point": "b71e941caccb53b84a42cc43a9ba27cf7a055a8bbbf735bc57410de3da8f742264a444252a01f8f02eaef54103934cee",
+            "no_tweak_point": null
+          },
+          {
+            "coin_ids": [
+              "efecea7056145d7b255390cdd9536b5940f0d53c6982d28a2416785db8f1060c"
+            ],
+            "a_sum": "8d9a5ed9c9b1a58476b07262007c636d775f2a33f0533737f3b3b0eaf99a8c0c51b3f2d87dc03a657e07f1828ab760fa",
+            "coin_id_l": "efecea7056145d7b255390cdd9536b5940f0d53c6982d28a2416785db8f1060c",
+            "input_hash": "6ba72f58643e730cde4335c382102f42ffb7f4474b6508cf527c226cc4fadc7c",
+            "tweak_point": "8f592d7957a6b8a96320e39b22818c9b2b965a1f6b328f813da81b952168a32795c0568c9f4b8713a70c929323f5719f",
+            "no_tweak_point": null
+          }
+        ],
+        "tweak_points": [
+          "b71e941caccb53b84a42cc43a9ba27cf7a055a8bbbf735bc57410de3da8f742264a444252a01f8f02eaef54103934cee",
+          "8f592d7957a6b8a96320e39b22818c9b2b965a1f6b328f813da81b952168a32795c0568c9f4b8713a70c929323f5719f"
+        ],
+        "detections": [
+          {
+            "coin_id": "cacb7fd587d0a91beaacca48e872c5595eef1d35f83ce1a0076cd947b4f9f9be",
+            "k": 0,
+            "label": null,
+            "wrapper": {
+              "asset_id": "5def2524b4b3d71371580b6f8e8907cb15be392f0d43e2895091d59452e361c5",
+              "hidden_puzzle_hash": null
+            },
+            "puzzle_hash": "e19726375002515017eaf5060557d118767e52031b60d40889946dc39df23f72",
+            "spend_tweak": "3393691542b280c4c03c8fbfbb109269445fccb2016fa8833574043e4b27bb17",
+            "group": 0
+          },
+          {
+            "coin_id": "737e674abc42fa6d5f00aa11d70b407cb12f588c4940dc17761097ea17b10600",
+            "k": 0,
+            "label": null,
+            "wrapper": {
+              "asset_id": "5def2524b4b3d71371580b6f8e8907cb15be392f0d43e2895091d59452e361c5",
+              "hidden_puzzle_hash": null
+            },
+            "puzzle_hash": "34f994f0ef2f048ee8c4be9d4aa322f2a6dfa06e7c7bc4ac11abf5030b464d1f",
+            "spend_tweak": "610f621172be4fd4265c5be2e3b7cc179a28d385eec8215d8fbdabd9f40522cc",
+            "group": 1
+          },
+          {
+            "coin_id": "427a29a0459edb34479fe13c3623311c2337f421750bc3ed60928a2d21885198",
+            "k": 1,
+            "label": null,
+            "wrapper": null,
+            "puzzle_hash": "5ec3e1551e7f6f08404f035025971a5631c1bbfdcc642bbef13483115377b528",
+            "spend_tweak": "07f0846cf313803ad5b3c5bbfa7578c919211e2581077a3bd1ee4e4c30439c2e",
+            "group": 1
+          }
+        ],
+        "detections_without_wrapper_list": [],
+        "not_detected": [],
+        "not_accepted": [
+          {
+            "coin_id": "737e674abc42fa6d5f00aa11d70b407cb12f588c4940dc17761097ea17b10600",
+            "reason": "no_cat_lineage"
+          }
+        ]
       }
     },
     {
@@ -1680,7 +1861,8 @@
           "648897990e64ef8b33f724e1b848fbcb6b350a96eac3ce0ce449956520e74c25",
           "28d90c88061d3552099d180b85df66d20ad3435586e8ee86eced4924ae29c516"
         ],
-        "not_detected": []
+        "not_detected": [],
+        "not_accepted": []
       }
     },
     {
@@ -1810,7 +1992,8 @@
             "coin_id": "a318ad95ab29fca2340f40347e650cc41aaa0c97ac3829fc21f41aa431db8533",
             "mistake": "scanning a spend group whose key sum is the identity"
           }
-        ]
+        ],
+        "not_accepted": []
       }
     },
     {
@@ -2055,7 +2238,8 @@
           }
         ],
         "detections_without_wrapper_list": [],
-        "not_detected": []
+        "not_detected": [],
+        "not_accepted": []
       }
     },
     {
@@ -2137,7 +2321,8 @@
         "detections_without_wrapper_list": [
           "60a3becaad5814252a229aa6658bc45f28e9a8cef24cad88af3dc535f3e5e846"
         ],
-        "not_detected": []
+        "not_detected": [],
+        "not_accepted": []
       }
     },
     {
@@ -2270,7 +2455,8 @@
             "coin_id": "80d16d4e2f503fe7b40ed3d885a73135e005181cfd0220a578efe79f498b4c06",
             "mistake": "accepting an encoding of condition code 64 that consensus does not"
           }
-        ]
+        ],
+        "not_accepted": []
       }
     }
   ]

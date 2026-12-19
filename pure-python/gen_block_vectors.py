@@ -14,7 +14,8 @@ those spends create, a recipient's keys, and what a scanner must find:
       ("Inputs for Shared Secret Derivation", "Spend Groups across Assets");
     - each group's A_sum, coin_id_L, input_hash and tweak point
       ("Tweak Points"), or why it has none;
-    - the detections ("Scanning a Block", "Matching Outputs under Wrappers").
+    - the detections ("Scanning a Block", "Matching Outputs under Wrappers");
+    - the detections a wallet does not accept ("Accepting a CAT Output").
 
 Every expected value is computed by this directory's implementation
 (layers.py, groups.py, scanner.py, shared.py) from the block itself; none is
@@ -75,6 +76,10 @@ at the block's height). Each vector has, in this order:
                        empty wrapper list
         not_detected   coins that a scanner with a named mistake would
                        report and a correct one does not: {coin_id, mistake}
+        not_accepted   detections that a wallet does not accept as received:
+                       {coin_id, reason}. The reason "no_cat_lineage" is a
+                       detection under a wrapper whose coin was not created
+                       by a cat_v2 spend of the wrapper's asset
 
 Hex strings carry no 0x prefix. Scalars and hashes are 32 bytes, points 48
 bytes; a wrapper is {asset_id, hidden_puzzle_hash} or null, as in
@@ -114,6 +119,7 @@ from layers import (
 from offers import Party, build_trade, silent_destinations
 from scanner import (
     block_tweak_points,
+    cat_lineage_holds,
     concurrent_spend_edges,
     scan_block,
     scan_block_tweak_points,
@@ -343,6 +349,13 @@ def block_vector(name: str, description: str, spends: list[CoinSpend], *, not_de
         assert coin_id in addition_ids and coin_id not in detected_ids, (name, mistake)
         not_detected_entries.append({"coin_id": coin_id.hex(), "mistake": mistake})
 
+    # "Accepting a CAT Output": a detection under a wrapper is a payment only
+    # if a cat_v2 spend of the wrapper's asset created the coin.
+    not_accepted_entries = [
+        {"coin_id": d["coin_id"].hex(), "reason": "no_cat_lineage"}
+        for d in detections if not cat_lineage_holds(d, spends)
+    ]
+
     return {
         "name": name,
         "description": description,
@@ -377,6 +390,7 @@ def block_vector(name: str, description: str, spends: list[CoinSpend], *, not_de
             "detections": detection_entries,
             "detections_without_wrapper_list": [d["coin_id"].hex() for d in without_list],
             "not_detected": not_detected_entries,
+            "not_accepted": not_accepted_entries,
         },
     }
 
@@ -737,6 +751,50 @@ def wrapper_list_order() -> dict:
     return vector
 
 
+def counterfeit_cat_output() -> dict:
+    v = "counterfeit-cat-output"
+    cat = Wrapper(named(v, "asset"))
+    # A CAT coin of the asset pays the recipient: a CAT output with lineage,
+    # and the reason the asset's wrapper is in the block's wrapper list.
+    cat_bundle, _ = build_send(
+        [cat_coin(v, "cat-coin", 2, cat, 2_000)], [Payment(*RECIPIENT, 400, cat)], CHANGE_PH,
+        agg_sig_data=AGG_SIG_DATA,
+    )
+    # An XCH coin, spent alone, creates a coin whose puzzle hash is wrap(W, h)
+    # for its own one-time puzzle hash h at k = 0, and an XCH output at k = 1.
+    coin = xch_coin(v, "xch-coin", 0, 1_000_000)
+    first, second = derive_silent_payment_outputs(sks([coin]), ids([coin]), [RECIPIENT, RECIPIENT])
+    counterfeit_ph = cat.wrap(first["puzzle_hash"])
+    conditions = {coin.coin_id: [
+        [CREATE_COIN, counterfeit_ph, 400], [CREATE_COIN, second["puzzle_hash"], 300_000],
+        [CREATE_COIN, CHANGE_PH, 698_600],
+    ]}
+    xch_bundle = spend_owned_coins([coin], conditions, AGG_SIG_DATA)
+    for bundle in (cat_bundle, xch_bundle):
+        problems, _ = check_bundle(bundle, AGG_SIG_DATA)
+        assert problems == []
+    xch_spend = xch_bundle.coin_spends[0]
+    counterfeit = coin_of(xch_spend, counterfeit_ph, 400)
+    vector = block_vector(
+        "counterfeit_cat_output",
+        "A CAT coin, spent alone, pays the recipient a CAT output at k = 0. In the same block an XCH "
+        "coin, spent alone, creates a coin with puzzle hash wrap(W, h), where W is that asset's "
+        "wrapper and h is the one-time puzzle hash of the XCH coin's own group at k = 0, and an XCH "
+        "output at k = 1. The coin created by the XCH coin is not a CAT: no cat_v2 spend created "
+        "it. A scanner matches it at k = 0 under W and goes on to k = 1, where it finds the XCH "
+        "output; a wallet does not accept it as received (not_accepted). The CAT output of the CAT "
+        "coin is accepted. With an empty wrapper list nothing is found.",
+        list(cat_bundle.coin_spends) + list(xch_bundle.coin_spends),
+    )
+    assert found(vector) == [(0, None, wrapper_json(cat), 1), (0, None, wrapper_json(cat), 1), (1, None, None, 1)]
+    detections = vector["expected"]["detections"]
+    assert [d["group"] for d in detections] == [0, 1, 1]
+    assert detections[1]["coin_id"] == hx(counterfeit.name())
+    assert vector["expected"]["not_accepted"] == [{"coin_id": hx(counterfeit.name()), "reason": "no_cat_lineage"}]
+    assert vector["expected"]["detections_without_wrapper_list"] == []
+    return vector
+
+
 def two_additions_one_puzzle_hash() -> dict:
     v = "two-additions-one-puzzle-hash"
     coin = xch_coin(v, "coin", 0, 1_000_000)
@@ -890,6 +948,7 @@ BUILDERS = [
     revocable_cat_revealed_puzzle_mismatch,
     cat_inside_cat,
     wrapper_list_order,
+    counterfeit_cat_output,
     two_additions_one_puzzle_hash,
     identity_key_sum,
     offer_maker_paid_through_settlement_coin,

@@ -7,7 +7,8 @@
 //! create, a recipient's scan secret key, spend public key and labels, and
 //! the expected results. Nothing here is taken from the reference except the
 //! file: the removals are deserialized into `CoinSpend`s and given to
-//! `sp_service::layers` (eligible_spend, the wrapper a spend adds),
+//! `sp_service::layers` (eligible_spend, the wrapper a spend adds, the
+//! lineage of a CAT output),
 //! `sp_service::grouping` (the wrapper list, the spend groups, their tweak
 //! points, the block's outputs) and `sp_client::scanner::scan_block` (the
 //! detections), and every result is compared with the file.
@@ -41,7 +42,7 @@ use sp_common::{
     SecretKey, Wrapper,
 };
 use sp_service::grouping::{block_wrappers, compute_group_tweak, group_spends, GroupedBlock};
-use sp_service::layers::{coin_wrapper, eligible_spend};
+use sp_service::layers::{cat_lineage_holds, coin_wrapper, eligible_spend};
 
 /// The block vector file, read in place (no copy under `crates/`).
 const VECTORS_PATH: &str = concat!(
@@ -51,10 +52,10 @@ const VECTORS_PATH: &str = concat!(
 
 /// sha256 of the block vector file, also pinned in
 /// `pure-python/tests/test_block_vectors.py` and `.github/workflows/ci.yml`.
-const VECTORS_SHA256: &str = "1fd4a144d439fbfb9da3003bf8d93d1e1f30ca62e43b08902f73be5922fcca40";
+const VECTORS_SHA256: &str = "376af42d4122834da2156c7cae1cb977949d47d221456e9c0b31d737b2b78803";
 
 /// The vectors of the file, in order.
-const NAMES: [&str; 18] = [
+const NAMES: [&str; 19] = [
     "single_xch_spend",
     "two_coin_cycle",
     "two_coins_one_key_cycle",
@@ -68,6 +69,7 @@ const NAMES: [&str; 18] = [
     "revocable_cat_revealed_puzzle_mismatch",
     "cat_inside_cat",
     "wrapper_list_order",
+    "counterfeit_cat_output",
     "two_additions_one_puzzle_hash",
     "identity_key_sum",
     "offer_maker_paid_through_settlement_coin",
@@ -462,6 +464,68 @@ fn detections_from_tweak_points() {
             );
         }
     }
+}
+
+/// "Accepting a CAT Output": the detections the file lists under
+/// `not_accepted` are the ones under a wrapper whose coin was not created by
+/// a `cat_v2` spend of the wrapper's asset (`layers::cat_lineage_holds` on
+/// the spend of the coin's parent), and no others.
+#[test]
+fn detections_a_wallet_does_not_accept() {
+    let mut counterfeits = 0;
+    for vector in vectors() {
+        let name = s(&vector["name"]);
+        let block = grouped(vector);
+        let spends = coin_spends(vector);
+        let mut not_accepted: Vec<(String, &str)> = Vec::new();
+        for d in scan(vector, &block, &block.wrappers) {
+            let Some(wrapper) = d.wrapper else { continue }; // XCH: no lineage to check
+            let parent = spends
+                .iter()
+                .find(|sp| <[u8; 32]>::from(sp.coin.coin_id()) == d.parent_coin_id)
+                .unwrap_or_else(|| panic!("{name}: the parent of a detected coin is spent in the block"));
+            if !cat_lineage_holds(&wrapper, parent) {
+                not_accepted.push((hex::encode(d.coin_id), "no_cat_lineage"));
+            }
+        }
+        let expected: Vec<(String, &str)> = list(&vector["expected"]["not_accepted"])
+            .iter()
+            .map(|e| (s(&e["coin_id"]).to_string(), s(&e["reason"])))
+            .collect();
+        assert_eq!(not_accepted, expected, "{name}: detections that are not accepted");
+        counterfeits += expected.len();
+    }
+    assert_eq!(counterfeits, 1, "the file holds one counterfeit CAT output");
+}
+
+/// The counterfeit of `counterfeit_cat_output` is matched at k = 0 under the
+/// wrapper, so the XCH output of the same group is found at k = 1; the CAT
+/// output of the CAT coin has lineage, and a `cat_v2` spend of another asset
+/// would not give it.
+#[test]
+fn a_counterfeit_cat_output_is_matched_and_not_accepted() {
+    let vector = vectors().iter().find(|v| s(&v["name"]) == "counterfeit_cat_output").expect("vector");
+    let block = grouped(vector);
+    let spends = coin_spends(vector);
+    let found = scan(vector, &block, &block.wrappers);
+    let seen: Vec<(u32, bool)> = found.iter().map(|d| (d.k, d.wrapper.is_some())).collect();
+    assert_eq!(seen, [(0, true), (0, true), (1, false)]);
+
+    let parent_of = |d: &DetectedCoin| {
+        spends
+            .iter()
+            .find(|sp| <[u8; 32]>::from(sp.coin.coin_id()) == d.parent_coin_id)
+            .expect("parent spend")
+    };
+    let (genuine, counterfeit, xch) = (&found[0], &found[1], &found[2]);
+    assert!(cat_lineage_holds(&genuine.wrapper.unwrap(), parent_of(genuine)));
+    assert!(!cat_lineage_holds(&counterfeit.wrapper.unwrap(), parent_of(counterfeit)));
+    assert_eq!(parent_of(counterfeit).coin.coin_id(), parent_of(xch).coin.coin_id(), "one XCH coin made both");
+    assert!(coin_wrapper(parent_of(counterfeit)).is_none(), "the counterfeit's parent is not a CAT");
+
+    // A cat_v2 parent of another asset is not lineage either.
+    let other_asset = Wrapper::cat([0u8; 32]);
+    assert!(!cat_lineage_holds(&other_asset, parent_of(genuine)));
 }
 
 /// With an empty wrapper list the scan finds exactly the coins the file

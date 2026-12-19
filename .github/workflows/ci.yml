@@ -43,7 +43,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VECTORS_SHA256: 99e489c61f995f2fcda262e3e4650cb240a3392e95e0ecd87b12d5220449a674
-      BLOCK_VECTORS_SHA256: 1fd4a144d439fbfb9da3003bf8d93d1e1f30ca62e43b08902f73be5922fcca40
+      BLOCK_VECTORS_SHA256: 376af42d4122834da2156c7cae1cb977949d47d221456e9c0b31d737b2b78803
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

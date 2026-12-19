@@ -608,6 +608,77 @@ def test_settlement_vector_detections_through_the_adapter(payment):
     assert all(r["wrapper"] is None for r in bare)
 
 
+# --------------------------------------------------------------------------
+# a counterfeit CAT output (the block vector file's counterfeit_cat_output)
+# --------------------------------------------------------------------------
+
+BLOCK_VECTORS_PATH = Path(__file__).resolve().parents[1] / "pure-python" / "block_vectors.json"
+# sha256 of the block vector file, as pinned by pure-python/tests/test_block_vectors.py.
+BLOCK_VECTORS_SHA256 = "376af42d4122834da2156c7cae1cb977949d47d221456e9c0b31d737b2b78803"
+
+
+def test_counterfeit_cat_output_is_matched_and_has_no_cat_parent():
+    """CHIP-0057 "Accepting a CAT Output", on the block of the block vector file.
+
+    An XCH coin creates a coin with puzzle hash wrap(W, h) for its own one-time
+    puzzle hash h at k = 0, and an XCH output at k = 1, in a block in which a CAT
+    coin of W's asset pays the recipient. The SDK scan of the block matches the
+    counterfeit under W and goes on to find the XCH output at k = 1. The lineage
+    check is the adapter's ``cat_from_parent_spend``, which a CAT coin must pass
+    before it can be spent: it refuses the counterfeit, whose parent is not a CAT
+    spend, and returns the CAT output of the CAT coin, in the wrapper's asset.
+    """
+    data = BLOCK_VECTORS_PATH.read_bytes()
+    assert hashlib.sha256(data).hexdigest() == BLOCK_VECTORS_SHA256
+    (vector,) = [v for v in json.loads(data)["vectors"] if v["name"] == "counterfeit_cat_output"]
+    expected = vector["expected"]
+
+    spends = [
+        sdk.CoinSpend(
+            sdk.Coin(_h(r["coin"]["parent_coin_info"]), _h(r["coin"]["puzzle_hash"]), r["coin"]["amount"]),
+            _h(r["puzzle_reveal"]),
+            _h(r["solution"]),
+        )
+        for r in vector["removals"]
+    ]
+    additions = [
+        sdk.Coin(_h(a["parent_coin_info"]), _h(a["puzzle_hash"]), a["amount"]) for a in vector["additions"]
+    ]
+    scan_sk = _sk(vector["recipient"]["scan_sk"])
+    records = sdk_adapter.detections_to_records(
+        sdk_adapter.scan_from_tweaks(
+            scan_sk,
+            _pk(vector["recipient"]["spend_pk"]),
+            sdk_adapter.tweak_data_from_block_spends(spends, additions),
+            sdk_adapter.label_registry(scan_sk, vector["recipient"]["labels"]),
+            shared.K_MAX,
+        ),
+        block_height=9,
+    )
+
+    def listed(entry, tweak_key):
+        return (entry["coin_id"], entry["k"], entry["label"], entry["wrapper"], entry["puzzle_hash"], entry[tweak_key])
+
+    by_coin_id = {r["coin_id"]: r for r in records}
+    assert len(by_coin_id) == len(records) == 3
+    assert sorted(listed(r, "tweak") for r in records) == sorted(
+        listed(d, "spend_tweak") for d in expected["detections"]
+    )
+
+    genuine, counterfeit, xch = (by_coin_id[d["coin_id"]] for d in expected["detections"])
+    assert (genuine["k"], counterfeit["k"], xch["k"]) == (0, 0, 1)
+    assert genuine["wrapper"] == counterfeit["wrapper"] and xch["wrapper"] is None
+    assert counterfeit["parent_coin_id"] == xch["parent_coin_id"] != genuine["parent_coin_id"]
+    assert expected["not_accepted"] == [{"coin_id": counterfeit["coin_id"], "reason": "no_cat_lineage"}]
+
+    spend_of = {bytes(cs.coin.coin_id()).hex(): cs for cs in spends}
+    coin_of = {bytes(c.coin_id()).hex(): c for c in additions}
+    cat = sdk_adapter.cat_from_parent_spend(spend_of[genuine["parent_coin_id"]], coin_of[genuine["coin_id"]])
+    assert bytes(cat.info.asset_id).hex() == genuine["wrapper"]["asset_id"]
+    with pytest.raises(ValueError, match="is not a CAT child"):
+        sdk_adapter.cat_from_parent_spend(spend_of[counterfeit["parent_coin_id"]], coin_of[counterfeit["coin_id"]])
+
+
 def test_asset_description():
     """The printed asset of a record: XCH, a CAT, or a revocable CAT."""
     asset = "a031232e72df4aa270c253a530b9b0d782d46ac7b5dad63c2aa37690bbb37f6d"

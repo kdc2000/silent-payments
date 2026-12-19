@@ -111,6 +111,20 @@ pub fn coin_wrapper(coin_spend: &CoinSpend) -> Option<Wrapper> {
     coin_wrapper_from_node(&a, puzzle)
 }
 
+/// Whether a coin detected under `wrapper` has CAT lineage ("Accepting a CAT
+/// Output"): `parent_spend`, the coin spend that created it, must have a
+/// puzzle reveal that is exactly `cat_v2` with the wrapper's asset ID. A coin
+/// with puzzle hash wrap(W, h) that an XCH coin created is still a match at
+/// its index k, and is not a payment.
+///
+/// The check needs the parent's coin spend, which tweak points do not carry.
+/// `sp-client` stores a detection with its `parent_coin_id` and does not make
+/// this check; a wallet built on it must, before it treats a CAT coin as
+/// received.
+pub fn cat_lineage_holds(wrapper: &Wrapper, parent_spend: &CoinSpend) -> bool {
+    coin_wrapper(parent_spend).is_some_and(|parent| parent.asset_id == wrapper.asset_id)
+}
+
 /// [`coin_wrapper`] over an already deserialized puzzle reveal: (asset_id,
 /// hidden_ph) when the `cat_v2` inner puzzle is exactly the revocation layer,
 /// (asset_id, none) for any other inner puzzle.

@@ -261,6 +261,7 @@ label 1 registered. One small block per behaviour:
 | `revocable_cat_revealed_puzzle_mismatch` | A revealed holder puzzle that is not the one the layer holds: not eligible. |
 | `cat_inside_cat` | Not eligible; the outer wrapper is in the list. |
 | `wrapper_list_order` | One asset ID without and with two hidden puzzle hashes, and a second asset: the list's order. |
+| `counterfeit_cat_output` | An XCH coin creates a coin with puzzle hash wrap(*W*, *h*): matched at `k` = 0, the output at `k` = 1 is still found, and a wallet does not accept it (`not_accepted`); a CAT output with lineage in the same block is accepted. |
 | `two_additions_one_puzzle_hash` | Two coins with one one-time puzzle hash are both detected. |
 | `identity_key_sum` | A cycle whose keys sum to the identity has no tweak point and is skipped. |
 | `offer_maker_paid_through_settlement_coin` | The maker is paid a CAT by the settlement coin (`k` = 0), with XCH change at `k` = 1 under label 0; the settlement coins are not eligible. |
@@ -305,7 +306,11 @@ and has these members:
     one-time `puzzle_hash`, `spend_tweak` and `group`, the index of the group
     that paid it;
   - `detections_without_wrapper_list`, the coins found with an empty wrapper
-    list, and `not_detected`, coins that a named mistake would report.
+    list, and `not_detected`, coins that a named mistake would report;
+  - `not_accepted`, detections that a wallet does not accept as received,
+    each with its `coin_id` and the `reason`: `no_cat_lineage` is a detection
+    under a wrapper whose coin was not created by a `cat_v2` spend of the
+    wrapper's asset (the CHIP's "Accepting a CAT Output").
 
 The order of multi-input groups and of detections is the reference
 implementation's; the CHIP does not fix it.
@@ -330,7 +335,8 @@ Simulator tests). Without them it covers:
 - the block vectors (`tests/test_block_vectors.py`, driven by
   `block_vectors.json`): the file's removals and additions through
   `eligible_spend`, the wrapper list, the edges, the spend groups, the tweak
-  points and `scan_block`, and the generator reproducing the file;
+  points and `scan_block`, the lineage check of a CAT output
+  (`scanner.cat_lineage_holds`), and the generator reproducing the file;
 - every bullet of the CHIP's "Required Behaviors", plus zero scalars, `K_max`,
   label rules, tweak points and the scripts
   (`tests/test_required_behaviors.py`);

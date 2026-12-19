@@ -33,7 +33,7 @@ from typing import Callable
 
 from chia_rs import Coin, CoinSpend, G1Element, PrivateKey, Program
 from groups import SpendGroup, block_wrappers
-from layers import Eligible, Wrapper, eligible_spend
+from layers import Eligible, Wrapper, _match_cat, eligible_spend
 from shared import (
     parse_g1_point,
     scan_for_silent_payment,
@@ -395,6 +395,31 @@ def scan_block_tweak_points(
             detected_coin_ids.add(d["coin_id"])
             detected.append(d)
     return detected
+
+
+def cat_lineage_holds(detection: dict, coin_spends: list[CoinSpend]) -> bool:
+    """Whether a wallet may treat a detection as received ("Accepting a CAT Output").
+
+    A detection under a wrapper W = (asset_id, hidden_ph) is a payment only
+    if the coin spend that created the coin has a puzzle reveal that is
+    exactly cat_v2 with the same asset_id. Anyone can create a coin with
+    puzzle hash wrap(W, h), for example from an XCH coin; such a coin is
+    still a match at its index k (the scan goes on to k + 1) and is not a
+    payment. A detection without a wrapper (XCH) has no lineage to check.
+
+    `coin_spends` must hold the spend of the coin's parent: the coin spends
+    of the block that created it. ValueError if it is not there, because
+    the check cannot be made without it.
+    """
+    wrapper = detection["wrapper"]
+    if wrapper is None:
+        return True
+    parent_id = bytes(detection["coin"].parent_coin_info)
+    parent = next((cs for cs in coin_spends if bytes(cs.coin.name()) == parent_id), None)
+    if parent is None:
+        raise ValueError(f"the spend of parent {parent_id.hex()} is not in coin_spends")
+    matched = _match_cat(parent.puzzle_reveal)
+    return matched is not None and matched[0] == wrapper.asset_id
 
 
 # --- Chain access (coinset CLI) ---

@@ -30,11 +30,13 @@ from groups import block_wrappers, children, conditions
 from layers import Wrapper, coin_wrapper, eligible_spend, wrap_puzzle_hash
 from scanner import (
     block_tweak_points,
+    cat_lineage_holds,
     concurrent_spend_edges,
     scan_block,
     scan_block_tweak_points,
     spend_groups,
 )
+from send_payment import owned_from_detection
 from shared import (
     build_label_map,
     compute_input_hash,
@@ -48,7 +50,7 @@ VECTORS_PATH = Path(__file__).resolve().parent.parent / "block_vectors.json"
 
 # sha256 of block_vectors.json, also pinned in .github/workflows/ci.yml and in
 # rust-scanner/crates/sp-client/tests/block_vectors.rs.
-BLOCK_VECTORS_SHA256 = "1fd4a144d439fbfb9da3003bf8d93d1e1f30ca62e43b08902f73be5922fcca40"
+BLOCK_VECTORS_SHA256 = "376af42d4122834da2156c7cae1cb977949d47d221456e9c0b31d737b2b78803"
 
 VECTORS_BYTES = VECTORS_PATH.read_bytes()
 _DIGEST = hashlib.sha256(VECTORS_BYTES).hexdigest()
@@ -74,6 +76,7 @@ EXPECTED_NAMES = [
     "revocable_cat_revealed_puzzle_mismatch",
     "cat_inside_cat",
     "wrapper_list_order",
+    "counterfeit_cat_output",
     "two_additions_one_puzzle_hash",
     "identity_key_sum",
     "offer_maker_paid_through_settlement_coin",
@@ -84,7 +87,7 @@ EXPECTED_NAMES = [
 VECTOR_KEYS = ["name", "description", "recipient", "removals", "additions", "expected"]
 EXPECTED_KEYS = [
     "spends", "wrapper_list", "edges", "groups", "tweak_points",
-    "detections", "detections_without_wrapper_list", "not_detected",
+    "detections", "detections_without_wrapper_list", "not_detected", "not_accepted",
 ]
 
 
@@ -354,6 +357,69 @@ def test_detections(name):
         assert entry["coin_id"] in coins and entry["coin_id"] not in detected
 
 
+@pytest.mark.parametrize("name", NAMES)
+def test_not_accepted(name):
+    """"Accepting a CAT Output": the detections a wallet does not accept are
+    the ones under a wrapper whose coin was not created by a cat_v2 spend of
+    the wrapper's asset. Computed by scanner.cat_lineage_holds, and again
+    from the file alone: the parent's spend is the removal the addition
+    names, and its cat_wrapper is the wrapper of a cat_v2 spend, or null."""
+    vector = by_name(name)
+    expected = vector["expected"]
+    spends, additions = coin_spends_of(vector), additions_of(vector)
+    scan_sk, spend_pk, labels = recipient_of(vector)
+
+    detections = scan_block(scan_sk, spend_pk, spends, additions, labels=labels)
+    assert [
+        {"coin_id": d["coin_id"].hex(), "reason": "no_cat_lineage"}
+        for d in detections if not cat_lineage_holds(d, spends)
+    ] == expected["not_accepted"]
+
+    parent_of = {a["coin_id"]: a["parent_coin_info"] for a in vector["additions"]}
+    cat_wrapper_of = {entry["coin_id"]: entry["cat_wrapper"] for entry in expected["spends"]}
+    from_file = []
+    for entry in expected["detections"]:
+        if entry["wrapper"] is None:
+            continue  # XCH: no lineage to check
+        parent_wrapper = cat_wrapper_of[parent_of[entry["coin_id"]]]
+        if parent_wrapper is None or parent_wrapper["asset_id"] != entry["wrapper"]["asset_id"]:
+            from_file.append({"coin_id": entry["coin_id"], "reason": "no_cat_lineage"})
+    assert from_file == expected["not_accepted"]
+
+
+def test_cat_lineage_needs_the_parent_spend_and_the_same_asset():
+    """cat_lineage_holds raises without the parent's spend (the check cannot be
+    made), and a cat_v2 parent of another asset is not lineage."""
+    vector = by_name("counterfeit_cat_output")
+    spends, additions = coin_spends_of(vector), additions_of(vector)
+    scan_sk, spend_pk, labels = recipient_of(vector)
+    genuine, counterfeit, xch = scan_block(scan_sk, spend_pk, spends, additions, labels=labels)
+    assert [cat_lineage_holds(d, spends) for d in (genuine, counterfeit, xch)] == [True, False, True]
+
+    with pytest.raises(ValueError, match="is not in coin_spends"):
+        cat_lineage_holds(genuine, [])
+    assert cat_lineage_holds(xch, []) is True  # nothing to look up for XCH
+
+    other_asset = Wrapper(bytes(32), genuine["wrapper"].hidden_puzzle_hash)
+    assert cat_lineage_holds({**genuine, "wrapper": other_asset}, spends) is False
+
+
+def test_a_counterfeit_cat_output_is_not_made_spendable():
+    """send_payment.owned_from_detection, which gives the recipient what it
+    needs to spend a detected coin, refuses the counterfeit and takes the CAT
+    output with lineage and the XCH output."""
+    vector = by_name("counterfeit_cat_output")
+    spends, additions = coin_spends_of(vector), additions_of(vector)
+    scan_sk, spend_pk, labels = recipient_of(vector)
+    spend_sk = PrivateKey.from_bytes(b(gen_block_vectors.RECIPIENT_SPEND_SK))
+    genuine, counterfeit, xch = scan_block(scan_sk, spend_pk, spends, additions, labels=labels)
+
+    with pytest.raises(ValueError, match="has no CAT lineage"):
+        owned_from_detection(counterfeit, spends, spend_sk)
+    assert owned_from_detection(genuine, spends, spend_sk).lineage is not None
+    assert owned_from_detection(xch, spends, spend_sk).lineage is None
+
+
 # --- What each vector is there to show ---
 
 def test_each_vector_shows_its_behaviour():
@@ -396,6 +462,21 @@ def test_each_vector_shows_its_behaviour():
     assert expected("cat_spent_alone")["detections_without_wrapper_list"] == []
     assert found("xch_and_cat_cycle") == [(0, None, True, 2), (1, None, False, 2)]
     assert expected("xch_and_cat_cycle")["detections_without_wrapper_list"] == []
+
+    # The counterfeit: matched at k = 0 under the wrapper, the XCH output after
+    # it found at k = 1, and the coin not accepted. Its parent is the XCH coin;
+    # the parent of the CAT output that is accepted is the CAT coin.
+    fake = by_name("counterfeit_cat_output")
+    assert found("counterfeit_cat_output") == [(0, None, True, 1), (0, None, True, 1), (1, None, False, 1)]
+    assert [d["group"] for d in fake["expected"]["detections"]] == [0, 1, 1]
+    genuine_id, counterfeit_id, _ = [d["coin_id"] for d in fake["expected"]["detections"]]
+    assert fake["expected"]["not_accepted"] == [{"coin_id": counterfeit_id, "reason": "no_cat_lineage"}]
+    parents = {a["coin_id"]: a["parent_coin_info"] for a in fake["additions"]}
+    cat_spend, xch_spend = fake["expected"]["spends"]
+    assert parents[genuine_id] == cat_spend["coin_id"] and cat_spend["cat_wrapper"] is not None
+    assert parents[counterfeit_id] == xch_spend["coin_id"] and xch_spend["cat_wrapper"] is None
+    assert fake["expected"]["detections_without_wrapper_list"] == []
+    assert all(by_name(n)["expected"]["not_accepted"] == [] for n in NAMES if n != "counterfeit_cat_output")
 
     holder = expected("revocable_cat_holder_path")
     assert holder["spends"][0]["eligible"] and holder["spends"][0]["wrapper"]["hidden_puzzle_hash"] is not None

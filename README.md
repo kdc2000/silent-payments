@@ -109,7 +109,7 @@ property.
 | chia-wallet-sdk branch (the head CHIP-0057 links) | `110f366cc61a14ffb36da60f1cd389356b865b2a` (`110f366`), branch `chip-0057-silent-payments` of https://github.com/kdc2000/chia-wallet-sdk, pull request [xch-dev/chia-wallet-sdk#407](https://github.com/xch-dev/chia-wallet-sdk/pull/407) |
 | `chia_wallet_sdk` wheel the SDK examples and their tests require | `0.36.0+g1c362a25`, built from the branch's commit `1c362a25` (the commit before the head, which differs from it in the napi type definitions only); see [`BUILD.md`](BUILD.md) |
 | CHIP-0057 test vectors | `tests/data/chip-0057-test_vectors.json` and `pure-python/tests/data/chip-0057-test_vectors.json`, byte-identical copies of the CHIP's file; every loader checks their SHA-256 |
-| Block-level test vectors | `pure-python/block_vectors.json`, SHA-256 `1fd4a144d439fbfb9da3003bf8d93d1e1f30ca62e43b08902f73be5922fcca40`, checked by `pure-python/tests/test_block_vectors.py`, by `rust-scanner/crates/sp-client/tests/block_vectors.rs` and in CI |
+| Block-level test vectors | `pure-python/block_vectors.json`, SHA-256 `376af42d4122834da2156c7cae1cb977949d47d221456e9c0b31d737b2b78803`, checked by `pure-python/tests/test_block_vectors.py`, by `rust-scanner/crates/sp-client/tests/block_vectors.rs` and in CI |
 
 CHIP-0057 names the commit of this repository it refers to; a README cannot name
 its own commit.
