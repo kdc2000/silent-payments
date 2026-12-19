@@ -68,7 +68,7 @@ PURE_PYTHON_VECTORS = (
 
 # The sha256 of the CHIP-0057 vectors file (the same pin as the SDK's and the
 # crates' loaders). Checked on the file's bytes BEFORE they are parsed.
-VECTORS_SHA256 = "c4fc3a776dd1805c0e2ea5bef486d17c68e8742e067131968eb0794bc0f85fb8"
+VECTORS_SHA256 = "99e489c61f995f2fcda262e3e4650cb240a3392e95e0ecd87b12d5220449a674"
 
 
 def _load_vectors(path: Path) -> dict:
@@ -814,7 +814,7 @@ def test_change_label_detected_with_no_labels_registered():
         _pk(recipient["scan_pk"]), spend_pk, a_sum, input_hash, 0
     )
     assert bytes(unlabeled).hex() == (
-        "980d14e591ef9db6d449eae11c7c43b3f753f07c79da105a06f27f75a2384dc1"
+        "bf8d129e29c54adf49b6e898a12459b9545b324aa58f310ef9c61386b21830ce"
     )
     assert bytes(unlabeled).hex() != output["puzzle_hash"]
 

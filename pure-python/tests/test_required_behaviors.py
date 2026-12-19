@@ -380,8 +380,8 @@ def _identity_sum_block():
     coin_n = Coin(b"\x22" * 32, neg_puzzle.get_tree_hash(), 1_000_000)
 
     # What a scanner WITHOUT the guard would derive: with A_sum = O the
-    # shared secret is SHA256(serialize(O)), the same for every recipient.
-    shared_secret = hashlib.sha256(bytes(G1Element())).digest()
+    # shared secret is serialize(O), the same for every recipient.
+    shared_secret = bytes(G1Element())
     predictable_ph = puzzle_hash_for_pk(
         derive_onetime_pk_full(SPEND_PK, derive_output_tweak(shared_secret, 0))
     )

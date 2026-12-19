@@ -55,7 +55,7 @@ const VECTORS_PATH: &str = concat!(
 );
 
 /// sha256 of the CHIP's vectors file, identical in all its copies.
-const VECTORS_SHA256: &str = "c4fc3a776dd1805c0e2ea5bef486d17c68e8742e067131968eb0794bc0f85fb8";
+const VECTORS_SHA256: &str = "99e489c61f995f2fcda262e3e4650cb240a3392e95e0ecd87b12d5220449a674";
 
 // -------------------------------------------------------------------------
 // Loading
@@ -333,7 +333,7 @@ fn check_payment(entry: &Value) -> usize {
         let k = k_of(out);
 
         let shared_secret = compute_shared_secret_sender(&a_sum, &scan_sk.public_key(), &input_hash);
-        assert_eq!(hex::encode(shared_secret), s(&out["shared_secret"]), "{name} output {n}: shared_secret (sender)");
+        assert_eq!(hex::encode(shared_secret), s(&out["ecdh_point"]), "{name} output {n}: serialized ECDH point (sender)");
         assert_eq!(
             compute_shared_secret_from_tweak(&scan_sk, &tweak_point),
             shared_secret,
@@ -360,9 +360,9 @@ fn check_payment(entry: &Value) -> usize {
             ecdh_point.scalar_multiply(&scan_sk.to_bytes());
             assert_eq!(hex::encode(ecdh_point.to_bytes()), s(&out["ecdh_point"]), "{name} output {n}: ecdh_point");
             assert_eq!(
-                <[u8; 32]>::from(Sha256::digest(ecdh_point.to_bytes())),
+                ecdh_point.to_bytes(),
                 shared_secret,
-                "{name} output {n}: shared_secret = sha256(ecdh_point)"
+                "{name} output {n}: the shared secret is the serialized ECDH point"
             );
 
             let wrapper = wrapper_from_json(wrapper_json);

@@ -16,7 +16,7 @@ use crate::wrapper::Wrapper;
 /// Derive the output tweak t_k for output index k.
 ///
 /// t_k = tagged_hash("Chia_SP/SharedSecret", shared_secret || ser32(k)) mod r
-pub fn derive_output_tweak(shared_secret: &[u8; 32], k: u32) -> ScalarField {
+pub fn derive_output_tweak(shared_secret: &[u8; 48], k: u32) -> ScalarField {
     let mut data = Vec::with_capacity(36);
     data.extend_from_slice(shared_secret);
     data.extend_from_slice(&k.to_be_bytes());
@@ -372,7 +372,7 @@ fn create_outputs_with(
     a_sum: &ScalarField,
     input_hash: &ScalarField,
     recipients: &[(PublicKey, PublicKey)],
-    derive_tweak: impl Fn(&[u8; 32], u32) -> ScalarField,
+    derive_tweak: impl Fn(&[u8; 48], u32) -> ScalarField,
 ) -> Result<Vec<(PublicKey, [u8; 32])>, SendError> {
     for (index, (scan_pk, spend_pk)) in recipients.iter().enumerate() {
         if scan_pk.is_inf() || spend_pk.is_inf() {
@@ -572,7 +572,7 @@ pub fn scan_tweak_point_budgeted(
 /// Whether to continue depends only on whether a match was found; callers that
 /// filter detections by wallet policy must do so after this returns.
 pub fn scan_shared_secret(
-    shared_secret: &[u8; 32],
+    shared_secret: &[u8; 48],
     spend_pk: &PublicKey,
     outputs: &OutputIndex,
     labels: &[(u32, PublicKey)],
@@ -591,7 +591,7 @@ pub fn scan_shared_secret(
 /// and no later candidate is tried at that k. One counter k runs across all
 /// assets. With an empty list every candidate is tested bare only.
 pub fn scan_shared_secret_wrapped(
-    shared_secret: &[u8; 32],
+    shared_secret: &[u8; 48],
     spend_pk: &PublicKey,
     outputs: &OutputIndex,
     wrappers: &[Wrapper],
@@ -635,12 +635,12 @@ fn matches_under_forms(
 /// before it is computed ([`WorkBudget`]) and the scan stops with
 /// [`OverBudget`] when one does not fit; without it, the loop is the CHIP's.
 fn scan_shared_secret_with(
-    shared_secret: &[u8; 32],
+    shared_secret: &[u8; 48],
     spend_pk: &PublicKey,
     outputs: &OutputIndex,
     wrappers: &[Wrapper],
     labels: &[(u32, PublicKey)],
-    derive_tweak: impl Fn(&[u8; 32], u32) -> ScalarField,
+    derive_tweak: impl Fn(&[u8; 48], u32) -> ScalarField,
     mut budget: Option<&mut WorkBudget>,
 ) -> Result<Vec<DetectedOutput>, OverBudget> {
     let mut detected = Vec::new();
@@ -722,8 +722,8 @@ pub fn aggregate_sender_sks(sks: &[&SecretKey]) -> ScalarField {
 mod tests {
     use super::*;
 
-    fn tv1_shared_secret() -> [u8; 32] {
-        hex::decode("d3ac1e8f651a73d2e20b43cb73fd6997de5504afbc04a2d4546a92d0020ba2c6")
+    fn tv1_shared_secret() -> [u8; 48] {
+        hex::decode("aa15516b2b572ebedcd3c048c07189485f8374449923389534125e99763845700d6d84d8edaf73b6516874d9a798de09")
             .unwrap().try_into().unwrap()
     }
 
@@ -754,7 +754,7 @@ mod tests {
         let tweak = derive_output_tweak(&shared_secret, 0);
         assert_eq!(
             hex::encode(tweak.as_bytes()),
-            "5c560301c50fa309ad43d0f82cd1af143f6e3769659c80e8c14a072331582ab1"
+            "4fe606f09d9f66e5fd01801b940f4de9ef4d1349e9852b7b0d8091e102463990"
         );
     }
 
@@ -766,7 +766,7 @@ mod tests {
         let onetime_pk = derive_onetime_pk(&spend_pk, &tweak);
         assert_eq!(
             hex::encode(onetime_pk.to_bytes()),
-            "b671487c1d275842f529f7a73a63a32a9a1a49e1dbabcac4058cc48626b6db31f48dc49e769a6f8076a9111ff14e964d"
+            "a88fd29dd2165432a0f6376844519d8f0a81f0377fa8775c5e996d7d2140b10cbb2c92532da2eda54c5451126a7b2547"
         );
     }
 
@@ -778,7 +778,7 @@ mod tests {
         let onetime_sk = derive_onetime_sk(&spend_sk, &tweak);
         assert_eq!(
             hex::encode(onetime_sk.to_bytes()),
-            "3c399c61ae130724903b3b650e936ff042b7646764289a33519e17100a89db37"
+            "2fc9a05086a2cb00dff8ea8875d10ec5f2964047e81144c59dd4a1cddb77ea16"
         );
     }
 
@@ -800,10 +800,10 @@ mod tests {
     fn test_labeled_spending_key_tv3() {
         // From TV3: (b_spend + t_0 + label_scalar) mod r
         // t_0 for TV3 is different from TV1 (different coin_id -> different input_hash -> different shared_secret)
-        // TV3 base one-time SK = (b_spend + t_0) mod r = 10021d8ab756b398cb4c4732864c264981e39a898e1ff4ea487b8f39f1bb6e77
-        // TV3 labeled one-time SK = (base + label_scalar) mod r = 58fc619583ff32e8e6e5cbe8587f4e1a395a04d538b132e5787d634cb64852dc
+        // TV3 base one-time SK = (b_spend + t_0) mod r = 6aab401bd7f8de69269c1f2b0796659ae7a3287f641dfc32e32533049f901140
+        // TV3 labeled one-time SK = (base + label_scalar) mod r = 3fb7dcd37b03e0710efbcbd8d027b5664b5beec80eb0de2f13270718641cf5a4
         let base_onetime_sk_bytes: [u8; 32] = hex::decode(
-            "10021d8ab756b398cb4c4732864c264981e39a898e1ff4ea487b8f39f1bb6e77"
+            "6aab401bd7f8de69269c1f2b0796659ae7a3287f641dfc32e32533049f901140"
         ).unwrap().try_into().unwrap();
         let label_scalar_bytes: [u8; 32] = hex::decode(
             "48fa440acca87f501b9984b5d23327d0b7766a4baa913dfb3001d412c48ce465"
@@ -814,7 +814,7 @@ mod tests {
         let labeled = base_scalar.add(&label_scalar);
         assert_eq!(
             hex::encode(labeled.as_bytes()),
-            "58fc619583ff32e8e6e5cbe8587f4e1a395a04d538b132e5787d634cb64852dc"
+            "3fb7dcd37b03e0710efbcbd8d027b5664b5beec80eb0de2f13270718641cf5a4"
         );
     }
 
@@ -921,7 +921,7 @@ mod tests {
     #[test]
     fn test_send_fails_when_output_tweak_is_zero() {
         // t_0 is fine, t_1 is zero: the whole send fails, not just one output.
-        let tweak_fn = |ss: &[u8; 32], k: u32| {
+        let tweak_fn = |ss: &[u8; 48], k: u32| {
             if k == 1 { zero() } else { derive_output_tweak(ss, k) }
         };
         let result = create_outputs_with(
@@ -1010,7 +1010,7 @@ mod tests {
         let input_hash = compute_input_hash(&[&coin_id], &sender.public_key());
         let ss_a = compute_shared_secret_sender(&a_sum, &rec_a.0, &input_hash);
         let ss_b = compute_shared_secret_sender(&a_sum, &rec_b.0, &input_hash);
-        let expect = |ss: &[u8; 32], spend: &PublicKey, k: u32| {
+        let expect = |ss: &[u8; 48], spend: &PublicKey, k: u32| {
             puzzle_hash_for_pk(&derive_onetime_pk(spend, &derive_output_tweak(ss, k)))
         };
         assert_eq!(outputs[0].1, expect(&ss_a, &rec_a.1, 0));
@@ -1039,15 +1039,12 @@ mod tests {
 
     #[test]
     fn test_scan_skips_group_with_identity_a_sum() {
-        // With A_sum = O the shared secret would be SHA256(serialize(O)) for
+        // With A_sum = O the shared secret would be serialize(O) for
         // everyone. Put the output that secret leads to on chain and check that
         // the scanner still reports nothing.
         let identity = PublicKey::default();
         let coin_id = [1u8; 32];
-        let predictable_secret: [u8; 32] = {
-            use sha2::{Digest, Sha256};
-            Sha256::digest(identity.to_bytes()).into()
-        };
+        let predictable_secret: [u8; 48] = identity.to_bytes();
         let t_0 = derive_output_tweak(&predictable_secret, 0);
         let bait = puzzle_hash_for_pk(&derive_onetime_pk(&tv1_spend_pk(), &t_0));
 
@@ -1104,7 +1101,7 @@ mod tests {
 
         phs.push(puzzle_hash_for_pk(&tv1_spend_pk()));
         let outputs = OutputIndex::new(&phs);
-        let tweak_fn = |ss: &[u8; 32], k: u32| {
+        let tweak_fn = |ss: &[u8; 48], k: u32| {
             if k == 1 { zero() } else { derive_output_tweak(ss, k) }
         };
         let stopped =
@@ -1197,7 +1194,7 @@ mod tests {
         let (_, l1) = generate_label(&scan_sk, 1).unwrap();
         let (_, l2) = generate_label(&scan_sk, 2).unwrap();
         let (_, l3) = generate_label(&scan_sk, 3).unwrap();
-        let ss = [0x11u8; 32];
+        let ss = [0x11u8; 48];
         let t_0 = derive_output_tweak(&ss, 0);
         let base = derive_onetime_pk(&spend_pk, &t_0);
         let ph1 = puzzle_hash_for_pk(&(&base + &l1));

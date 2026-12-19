@@ -1,46 +1,49 @@
 //! ECDH shared secret computation for silent payments.
 
 use chia_bls::{PublicKey, SecretKey};
-use sha2::{Sha256, Digest};
+
 
 use crate::scalar::ScalarField;
 use crate::tagged_hash::tagged_hash;
 
-/// Compute sender-side ECDH shared secret: SHA256((input_hash * sender_sk) * scan_pk).
+/// Compute sender-side ECDH shared secret: serialize((input_hash * sender_sk) * scan_pk).
+///
+/// As in BIP-352, the serialized point goes straight into the tagged hash
+/// "Chia_SP/SharedSecret" (see `derive_output_tweak`); it is not hashed first.
 pub fn compute_shared_secret_sender(
     sender_sk: &ScalarField,
     scan_pk: &PublicKey,
     input_hash: &ScalarField,
-) -> [u8; 32] {
+) -> [u8; 48] {
     let adjusted = input_hash.mul(sender_sk);
     let mut point = *scan_pk;
     point.scalar_multiply(adjusted.as_bytes());
-    Sha256::digest(point.to_bytes()).into()
+    point.to_bytes()
 }
 
-/// Compute scanner-side ECDH shared secret: SHA256(scan_sk * (input_hash * sender_pk)).
+/// Compute scanner-side ECDH shared secret: serialize(scan_sk * (input_hash * sender_pk)).
 pub fn compute_shared_secret_scanner(
     scan_sk: &SecretKey,
     sender_pk: &PublicKey,
     input_hash: &ScalarField,
-) -> [u8; 32] {
+) -> [u8; 48] {
     let mut point = *sender_pk;
     point.scalar_multiply(input_hash.as_bytes());
     point.scalar_multiply(&scan_sk.to_bytes());
-    Sha256::digest(point.to_bytes()).into()
+    point.to_bytes()
 }
 
 /// Compute the shared secret from a spend group's tweak point.
 ///
 /// The tweak point is T = input_hash * A_sum (CHIP-0057 "Tweak Points"), so
-/// SHA256(serialize(scan_sk * T)) equals [`compute_shared_secret_scanner`].
+/// serialize(scan_sk * T) equals [`compute_shared_secret_scanner`].
 ///
 /// The caller MUST have checked that `tweak_point` is in the prime-order
 /// subgroup (`PublicKey::from_bytes` does) and is not the identity.
-pub fn compute_shared_secret_from_tweak(scan_sk: &SecretKey, tweak_point: &PublicKey) -> [u8; 32] {
+pub fn compute_shared_secret_from_tweak(scan_sk: &SecretKey, tweak_point: &PublicKey) -> [u8; 48] {
     let mut point = *tweak_point;
     point.scalar_multiply(&scan_sk.to_bytes());
-    Sha256::digest(point.to_bytes()).into()
+    point.to_bytes()
 }
 
 /// Compute input hash from coin IDs and sender public key.
@@ -67,6 +70,7 @@ pub fn compute_input_hash(coin_ids: &[&[u8; 32]], sender_pk: &PublicKey) -> Scal
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
 
     // Test Vector 1 constants
     fn tv1_coin_id() -> [u8; 32] {
@@ -140,7 +144,7 @@ mod tests {
         let shared_secret = compute_shared_secret_sender(&sender_sk, &tv1_scan_pk(), &input_hash);
         assert_eq!(
             hex::encode(shared_secret),
-            "d3ac1e8f651a73d2e20b43cb73fd6997de5504afbc04a2d4546a92d0020ba2c6"
+            "aa15516b2b572ebedcd3c048c07189485f8374449923389534125e99763845700d6d84d8edaf73b6516874d9a798de09"
         );
     }
 
@@ -153,12 +157,12 @@ mod tests {
 
         let shared_secret = compute_shared_secret_scanner(&scan_sk, &sender_pk, &input_hash);
         assert!(
-            hex::encode(shared_secret).starts_with("d3ac1e8f"),
-            "scanner shared secret should start with d3ac1e8f"
+            hex::encode(shared_secret).starts_with("aa15516b"),
+            "scanner shared secret should start with aa15516b"
         );
         assert_eq!(
             hex::encode(shared_secret),
-            "d3ac1e8f651a73d2e20b43cb73fd6997de5504afbc04a2d4546a92d0020ba2c6"
+            "aa15516b2b572ebedcd3c048c07189485f8374449923389534125e99763845700d6d84d8edaf73b6516874d9a798de09"
         );
     }
 

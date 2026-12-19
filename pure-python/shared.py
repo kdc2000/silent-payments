@@ -397,24 +397,29 @@ def compute_shared_secret_full(
     recipient_scan_pk: G1Element,
     input_hash: int,
 ) -> bytes:
-    """Sender-side ECDH shared secret: SHA256(serialize((input_hash * a_sum) * B_scan))."""
+    """Sender-side ECDH shared secret: serialize((input_hash * a_sum) * B_scan).
+
+    As in BIP-352, the serialized point goes straight into the tagged hash
+    "Chia_SP/SharedSecret" (see derive_output_tweak); it is not hashed first.
+    """
     adjusted_scalar = (input_hash * _scalar(sender_sk)) % GROUP_ORDER
     ecdh_point = scalar_mult_g1(adjusted_scalar, recipient_scan_pk)
-    return hashlib.sha256(bytes(ecdh_point)).digest()
+    return bytes(ecdh_point)
 
 
 def compute_shared_secret_from_tweak_point(scan_sk: PrivateKey, tweak_point: G1Element) -> bytes:
-    """Scanner-side ECDH shared secret: SHA256(serialize(b_scan * T)).
+    """Scanner-side ECDH shared secret: serialize(b_scan * T).
 
     `tweak_point` must already be validated (see parse_g1_point) when it
     comes from another party.
     """
     ecdh_point = scalar_mult_g1(_scalar(scan_sk), tweak_point)
-    return hashlib.sha256(bytes(ecdh_point)).digest()
+    return bytes(ecdh_point)
 
 
 def derive_output_tweak(shared_secret: bytes, k: int) -> int:
-    """Derive the output tweak t_k for output index k.
+    """Derive the output tweak t_k for output index k:
+    tagged_hash("Chia_SP/SharedSecret", serialize(S) || ser32(k)) mod r.
 
     The result can be zero (with negligible probability); senders fail and
     scanners stop in that case ("Zero Scalars").

@@ -4,7 +4,7 @@
 //! the spend PUBLIC key only (CHIP-0057 "Scanning a Spend Group": "it never
 //! needs the spend secret key"). The server pre-computes one tweak point
 //! `T = input_hash * A_sum` per spend group, so the client only needs
-//! `SHA256(serialize(scan_sk * T))` to get the shared secret. The scan secret
+//! `serialize(scan_sk * T)` to get the shared secret. The scan secret
 //! key never leaves the client.
 //!
 //! A detection carries the combined tweak `(t_k + label_scalar) mod r`. Turning
@@ -327,8 +327,8 @@ mod tests {
         tweak_point
     }
 
-    const TV1_PH: &str = "23adba149dd9000d65e0f8e21b6975364cbe89a63caf56533df4b7664c21fbf5";
-    const TV6_PH_K1: &str = "0dcde144401307ca3caa58239572e6ab3d0a7f09b4f5d8993d652081c2151f84";
+    const TV1_PH: &str = "c634e0e39d1eac60ca7c7b04b8a91ab9f045c44f5bc5555d91f115d0861789db";
+    const TV6_PH_K1: &str = "cde51d0965f2da543fc7c13784321a65ec18c5deeecbf10a514d3c9d0b568039";
 
     fn output(puzzle_hash: [u8; 32], coin_tag: u8, amount: u64) -> OutputMeta {
         OutputMeta {
@@ -355,7 +355,7 @@ mod tests {
         let shared_secret = compute_shared_secret_from_tweak(&scan_sk, &tweak_point);
         assert_eq!(
             hex::encode(shared_secret),
-            "d3ac1e8f651a73d2e20b43cb73fd6997de5504afbc04a2d4546a92d0020ba2c6",
+            "aa15516b2b572ebedcd3c048c07189485f8374449923389534125e99763845700d6d84d8edaf73b6516874d9a798de09",
             "shared secret should match TV1 expected value"
         );
     }
@@ -378,7 +378,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(detections[0].tweak.as_bytes()),
-            "5c560301c50fa309ad43d0f82cd1af143f6e3769659c80e8c14a072331582ab1",
+            "4fe606f09d9f66e5fd01801b940f4de9ef4d1349e9852b7b0d8091e102463990",
             "unlabeled detection carries t_0 of TV1"
         );
         assert_eq!(detections[0].k, 0, "k should be 0");
@@ -393,7 +393,7 @@ mod tests {
         let onetime_sk = derive_onetime_sk_for_detection(&detections[0], &tv1_spend_sk()).unwrap();
         assert_eq!(
             hex::encode(onetime_sk.to_bytes()),
-            "3c399c61ae130724903b3b650e936ff042b7646764289a33519e17100a89db37",
+            "2fc9a05086a2cb00dff8ea8875d10ec5f2964047e81144c59dd4a1cddb77ea16",
             "onetime_sk should match TV1"
         );
     }
@@ -492,7 +492,7 @@ mod tests {
     fn tv3_labeled_output() -> OutputMeta {
         // TV3 labeled puzzle hash
         OutputMeta {
-            puzzle_hash: hex32("ba271d218d487e8e5dc994a09a8580e1e8a0559a615bd5805cff11b5a343441c"),
+            puzzle_hash: hex32("b7712704c5dd8705669c6ee42eaa3bedb061e6cc6fd2e8af7f9768ced57a0dda"),
             coin_id: hex32("4504f59ea184be18924f95244649287382ec6cdc13f333a8990f648c803a6dac"),
             amount: 2000,
             parent_coin_id: [0u8; 32],
@@ -543,7 +543,7 @@ mod tests {
 
         // The detection carries (t_0 + label_scalar) mod r, from TV3's values.
         let t_0 = ScalarField::from_bytes_raw(hex32(
-            "301e842ace534f7de854dcc5a48a656d7e9a6d8b8f93db9fb8277f4d1889bdf1",
+            "16d9ff68c557fd06106adcb61c32ccb9909c577e659386e952d12318c65e60b9",
         ));
         let label_scalar = ScalarField::from_bytes_raw(hex32(
             "48fa440acca87f501b9984b5d23327d0b7766a4baa913dfb3001d412c48ce465",
@@ -554,7 +554,7 @@ mod tests {
         let onetime_sk = derive_onetime_sk_for_detection(detected, &tv1_spend_sk()).unwrap();
         assert_eq!(
             hex::encode(onetime_sk.to_bytes()),
-            "58fc619583ff32e8e6e5cbe8587f4e1a395a04d538b132e5787d634cb64852dc",
+            "3fb7dcd37b03e0710efbcbd8d027b5664b5beec80eb0de2f13270718641cf5a4",
             "labeled onetime_sk should match TV3"
         );
         assert_eq!(
@@ -600,7 +600,7 @@ mod tests {
         let sk_1 = derive_onetime_sk_for_detection(&detections[1], &tv1_spend_sk()).unwrap();
         assert_eq!(
             hex::encode(sk_1.to_bytes()),
-            "3b24defe2c06602f0881c526911c87905c90153d58b9c70ac207db36c0d1891f",
+            "3c00b50dc202c0a95367ab14145dd8e099cdfd384a19600666fd6ef27d28e210",
             "one-time SK at k = 1 should match TV6"
         );
 
@@ -622,7 +622,7 @@ mod tests {
     fn test_scan_block_tv7_change_label_found_without_caller_labels() {
         let coin_id: [u8; 32] = Sha256::digest(b"test-vector-7-coin").into();
         let change_output = output(
-            hex32("6e0d9f029ea7e8129bf4839d7e805dac5da5b9af5f51fe0374547ac24f8f5257"),
+            hex32("fb0527fcccdc06adceebdb27e951fa12ae65c3f4e3a10e0408f8584bc9fc3973"),
             0x70,
             4000,
         );
@@ -643,7 +643,7 @@ mod tests {
 
             // tweak = (t_0 + label_scalar_0) mod r, from TV7's values.
             let t_0 = ScalarField::from_bytes_raw(hex32(
-                "146540ede99c556f61907c7d0ae1e365aa91f3c116709ef64135a4ccecec0322",
+                "43c5f2c412be5ca15e606d8a1ef87dd8366f53ca2cc3034ec2c0920346cf0ec7",
             ));
             let label_scalar = ScalarField::from_bytes_raw(hex32(
                 "3106829938a8b73a652a9a31c6c76a37e32f67f924a50e3649291d6904f22082",
@@ -654,7 +654,7 @@ mod tests {
                 derive_onetime_sk_for_detection(&detections[0], &tv1_spend_sk()).unwrap();
             assert_eq!(
                 hex::encode(onetime_sk.to_bytes()),
-                "254f5ce70b4870c4a9b2811bb36b0e79910a88b839a1c6771ab2d222cb0fd42a",
+                "54b00ebd346a77f6a6827228c781a8ec1ce7e8c14ff42acf9c3dbf5924f2dfcf",
                 "one-time SK should match TV7"
             );
         }
@@ -714,7 +714,7 @@ mod tests {
         // block: it must not be reported, and the real tweak point next to it
         // must still be processed.
         let identity = PublicKey::default();
-        let public_secret: [u8; 32] = Sha256::digest(identity.to_bytes()).into();
+        let public_secret: [u8; 48] = identity.to_bytes();
         let bait_ph = puzzle_hash_for_pk(&derive_onetime_pk(
             &tv1_spend_pk(),
             &derive_output_tweak(&public_secret, 0),

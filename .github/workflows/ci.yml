@@ -42,8 +42,8 @@ jobs:
     name: CHIP-0057 test vectors are reproduced
     runs-on: ubuntu-latest
     env:
-      VECTORS_SHA256: c4fc3a776dd1805c0e2ea5bef486d17c68e8742e067131968eb0794bc0f85fb8
-      BLOCK_VECTORS_SHA256: f151edf66bc9810f1ba9a77f94ee58af146e5eb27a360c6701b9a1c0ceed89a2
+      VECTORS_SHA256: 99e489c61f995f2fcda262e3e4650cb240a3392e95e0ecd87b12d5220449a674
+      BLOCK_VECTORS_SHA256: 048f2e469be26bb5a0598ba884db90d63740d8449fa137f026d805c2038d27a9
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

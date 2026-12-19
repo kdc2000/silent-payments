@@ -101,7 +101,7 @@ VECTORS_PATH = os.path.join(os.path.dirname(__file__), "data", "chip-0057-test_v
 # sha256 of the vectors file, the same in every copy (the CHIPs repository, this
 # implementation and the SDK). It is checked on the file's bytes before they are
 # parsed, so an edited or substituted copy fails every test.
-VECTORS_SHA256 = "c4fc3a776dd1805c0e2ea5bef486d17c68e8742e067131968eb0794bc0f85fb8"
+VECTORS_SHA256 = "99e489c61f995f2fcda262e3e4650cb240a3392e95e0ecd87b12d5220449a674"
 
 with open(VECTORS_PATH, "rb") as _f:
     _VECTORS_DIGEST = hashlib.sha256(_f.read()).hexdigest()
@@ -115,7 +115,7 @@ VECTORS = json.loads(VECTORS_TEXT)
 PREFIXES = {"mainnet": "spxch", "testnet": "tspxch"}
 
 # sha256 of the vectors file before the Extension to CATs (Vectors 1-8)
-OLD_FILE_SHA256 = "63242665f418d69cdf7a365852895f3682fb110d0e1e97b6377d688853fadbc8"
+OLD_FILE_SHA256 = "6e6474630dd8441637c557eb8fcf51ff2a1544d7a4cb1da3276f882ddc31df7a"
 # Entries and top-level sections added since; removing them gives the old file
 NEW_PAYMENTS = {"vector_9_cat_payment", "vector_10_mixed_xch_cat_group", "vector_11_revocable_cat"}
 NEW_SECTIONS = {"settlement_payments"}
@@ -228,7 +228,7 @@ def test_payment_sender(payment):
     assert len(derived) == len(payment["outputs"])
     for got, out in zip(derived, payment["outputs"]):
         assert got["k"] == out["k"]
-        assert got["shared_secret"].hex() == out["shared_secret"]
+        assert got["shared_secret"].hex() == out["ecdh_point"]
         assert int_hex(got["t_k"]) == out["t_k"]
         assert bytes(got["onetime_pk"]).hex() == out["onetime_pk"]
         assert got["puzzle_hash"].hex() == out["puzzle_hash"]
@@ -327,7 +327,7 @@ def check_extended_outputs(payment) -> None:
         scalar = input_hash * int.from_bytes(bytes(a_sum), "big") % GROUP_ORDER
         ecdh_point = shared.scalar_mult_g1(scalar, scan_pk)
         assert bytes(ecdh_point).hex() == out["ecdh_point"]
-        assert hashlib.sha256(bytes(ecdh_point)).hexdigest() == out["shared_secret"]
+        assert bytes(ecdh_point).hex() == out["ecdh_point"]
 
         wrapper = wrapper_from_json(out["wrapper"])
         puzzle_hash = bytes.fromhex(out["puzzle_hash"])

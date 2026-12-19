@@ -28,12 +28,12 @@
             "address_spend_pk": "8afc580192f44fab624f613369f792eff3220ea3ca822eb839ab2c9309e527dbf6f31e22e0831ba5088c952625a75c74"
           },
           "k": 0,
-          "shared_secret": "d3ac1e8f651a73d2e20b43cb73fd6997de5504afbc04a2d4546a92d0020ba2c6",
-          "t_k": "5c560301c50fa309ad43d0f82cd1af143f6e3769659c80e8c14a072331582ab1",
-          "onetime_pk": "b671487c1d275842f529f7a73a63a32a9a1a49e1dbabcac4058cc48626b6db31f48dc49e769a6f8076a9111ff14e964d",
-          "puzzle_hash": "23adba149dd9000d65e0f8e21b6975364cbe89a63caf56533df4b7664c21fbf5",
-          "spend_tweak": "5c560301c50fa309ad43d0f82cd1af143f6e3769659c80e8c14a072331582ab1",
-          "onetime_sk": "3c399c61ae130724903b3b650e936ff042b7646764289a33519e17100a89db37"
+          "ecdh_point": "aa15516b2b572ebedcd3c048c07189485f8374449923389534125e99763845700d6d84d8edaf73b6516874d9a798de09",
+          "t_k": "4fe606f09d9f66e5fd01801b940f4de9ef4d1349e9852b7b0d8091e102463990",
+          "onetime_pk": "a88fd29dd2165432a0f6376844519d8f0a81f0377fa8775c5e996d7d2140b10cbb2c92532da2eda54c5451126a7b2547",
+          "puzzle_hash": "c634e0e39d1eac60ca7c7b04b8a91ab9f045c44f5bc5555d91f115d0861789db",
+          "spend_tweak": "4fe606f09d9f66e5fd01801b940f4de9ef4d1349e9852b7b0d8091e102463990",
+          "onetime_sk": "2fc9a05086a2cb00dff8ea8875d10ec5f2964047e81144c59dd4a1cddb77ea16"
         }
       ]
     },
@@ -62,12 +62,12 @@
             "address_spend_pk": "8afc580192f44fab624f613369f792eff3220ea3ca822eb839ab2c9309e527dbf6f31e22e0831ba5088c952625a75c74"
           },
           "k": 0,
-          "shared_secret": "e9b20a7df882357c76abb4b5f87dcfc9a64cda6413c85f61efa1c4e81e1be50d",
-          "t_k": "13682ff0957fce11761842863c1658c4cfe9dad4b312fb5fcd71f66567d33d9b",
-          "onetime_pk": "97b332699dfd7741b3f0c8bf1e1a0edef3b4ad7a092a8f38d74f17216cfb1d0f5abe7d853f8e3223407be827c9c3aaa8",
-          "puzzle_hash": "596275d286042c639d97e3765fe89d0e5554ac250e0fb4c594a9165017c0a9e5",
-          "spend_tweak": "13682ff0957fce11761842863c1658c4cfe9dad4b312fb5fcd71f66567d33d9b",
-          "onetime_sk": "673970a3a820af748c4984fb2779f1a626f0abd5b19d70a95dc606514104ee22"
+          "ecdh_point": "b3a1054387becefcca3549f7f3190b8b7f7de340f771a9a3579c132a44688f613ac18339e043d1efdfd2358d03933581",
+          "t_k": "198c4af3338a1e6bb69cc5db6da4e396b0dc2168661faed2a97f02b8c7ec984c",
+          "onetime_pk": "b88ede672effe36f00c0edee93988b380d7921f32f368997767ba40f17764b63dbabe692eab367c50fdc785a480a1724",
+          "puzzle_hash": "307723ef25c57a2f1cbe72befc6405b45b6fe14bbc805f96f247bcc8932241ae",
+          "spend_tweak": "198c4af3338a1e6bb69cc5db6da4e396b0dc2168661faed2a97f02b8c7ec984c",
+          "onetime_sk": "6d5d8ba6462affceccce085059087c7807e2f26964aa241c39d312a4a11e48d3"
         },
         {
           "recipient": {
@@ -79,12 +79,12 @@
             "address_spend_pk": "99c454a391281b0c0c25ca8175d93ba9d6c4ce9dabe5a25e28b38c2e9ce66aabe50a73f64a477b212ce110dac1e79813"
           },
           "k": 0,
-          "shared_secret": "1450c748a04e4925bf34d0ef09e21fd1dab0eb0a3675efcb5b2da66d813c06e9",
-          "t_k": "21d2901f3189dc8def5c5a29e84933a5543ceabd131653dd2ea1951523045976",
-          "onetime_pk": "a2557b2b6029fcc6783e8447588311a06b5d3dcad132a318d40bf0d6114595dd3d14fd58fe6f6c88dfa190aaa6bef873",
-          "puzzle_hash": "65249bcb907c9a6fac2e14499f6220cc24ba9359767d680c19405da06b69b263",
-          "spend_tweak": "21d2901f3189dc8def5c5a29e84933a5543ceabd131653dd2ea1951523045976",
-          "onetime_sk": "1ee096583fa58d9e1bab8df0d41a62c7d48f4c3f0fb5ec99f8977a498c217a34"
+          "ecdh_point": "8d81310a8aff8d1f15f2f5a828a9299a0031198e18ba556297bb6a618ec6df960bae6d49118c62005a004341868f1890",
+          "t_k": "667c974bebcc23e39416c28c2a53e6dc6a9148ad50359e34f621a94ff0512b3f",
+          "onetime_pk": "aaa94c1c15da630beccd712c0683a53317d91367c11aa5ffa9fd0af51d1a7a09d427e281308357d70a2b6610f3642a0c",
+          "puzzle_hash": "a7c58d91f781cdf1671a4fbcc696243fc1706e2a8f4000de812625dafec6b564",
+          "spend_tweak": "667c974bebcc23e39416c28c2a53e6dc6a9148ad50359e34f621a94ff0512b3f",
+          "onetime_sk": "638a9d84f9e7d4f3c065f653162515feeae3aa2f4cd536f1c0178e84596e4bfd"
         }
       ]
     },
@@ -113,12 +113,12 @@
             "address_spend_pk": "965250fb8503cff4c244f360ab84075bfe2da01091745d0e8ce36024ab12e96277d1f02fbbe01cee412dd2ce1b7414c2"
           },
           "k": 0,
-          "shared_secret": "3d1eabb622c40142d4b2557fc222a22cd93d98550255cecb2b6a84985f49215d",
-          "t_k": "301e842ace534f7de854dcc5a48a656d7e9a6d8b8f93db9fb8277f4d1889bdf1",
-          "onetime_pk": "97e7466509081a3ed6e50ba0231a6fa1b48d8c910ac6ec933e26cd5091569c615f299726c91a730dbf51a26cb249f17c",
-          "puzzle_hash": "ba271d218d487e8e5dc994a09a8580e1e8a0559a615bd5805cff11b5a343441c",
-          "spend_tweak": "052b20e2715e5185d0b489736d1bb538e25333d43a26bd9be8295360dd16a255",
-          "onetime_sk": "58fc619583ff32e8e6e5cbe8587f4e1a395a04d538b132e5787d634cb64852dc"
+          "ecdh_point": "8de66b590d241eb2f9a09626c8a662b4890d593b83480d96f0448db07e24201a68c4e583a5c4c4153c2c51b8d935438e",
+          "t_k": "16d9ff68c557fd06106adcb61c32ccb9909c577e659386e952d12318c65e60b9",
+          "onetime_pk": "909a3232f7fc744df287a0867fb3023648589b3d13321ecb6270c4ae2198f5f6a96828ee25f7a2c294b066bd4f688169",
+          "puzzle_hash": "b7712704c5dd8705669c6ee42eaa3bedb061e6cc6fd2e8af7f9768ced57a0dda",
+          "spend_tweak": "5fd4437392007c562c04616bee65f48a4812c1ca1024c4e482d2f72b8aeb451e",
+          "onetime_sk": "3fb7dcd37b03e0710efbcbd8d027b5664b5beec80eb0de2f13270718641cf5a4"
         }
       ]
     },
@@ -152,12 +152,12 @@
             "address_spend_pk": "8afc580192f44fab624f613369f792eff3220ea3ca822eb839ab2c9309e527dbf6f31e22e0831ba5088c952625a75c74"
           },
           "k": 0,
-          "shared_secret": "e729dea8c4732747d0e5e930607c52ddfce01ff7c72eaec9ee7c84131e078494",
-          "t_k": "18fafd6001bef3fece078f469731b40a5f362994795f9ff6b9339aa235fee312",
-          "onetime_pk": "b71f484e6d90a657b215ad7bff6f96a8d9bff07e0133d74917cc6c3ef6fa273a706aa56e1fd6da19ed5466f16450ccb1",
-          "puzzle_hash": "5d7fc7d7447c746cfb400e801a169fc7bfd1c13e03bc7866e6b743860a53ac6b",
-          "spend_tweak": "18fafd6001bef3fece078f469731b40a5f362994795f9ff6b9339aa235fee312",
-          "onetime_sk": "6ccc3e13145fd561e438d1bb82954cebb63cfa9577ea15404987aa8e0f309399"
+          "ecdh_point": "b99921528f3e0b744040ad552d2209eae9092542f4968ab7a85a5c68098f09241a5d5112916f232fdd0edca5f0045080",
+          "t_k": "1ccf1be05d9dadff148a0519d1e7720b62224564e682d241949d4c9929ba1d9d",
+          "onetime_pk": "9842e1375c9c3ba45645f8b14e5dced5486a92bad29bec2085d4ed015fcb2bc2ea4636ea2cb4ed3dd3c8d3b2885818c3",
+          "puzzle_hash": "0ccc7588f5f840a69b93fa1dc0478e71c48c6be77e5ee9e2134e37b001e3f67e",
+          "spend_tweak": "1ccf1be05d9dadff148a0519d1e7720b62224564e682d241949d4c9929ba1d9d",
+          "onetime_sk": "70a05c93703e8f622abb478ebd4b0aecb9291665e50d478b24f15c8502ebce24"
         }
       ]
     },
@@ -186,12 +186,12 @@
             "address_spend_pk": "8afc580192f44fab624f613369f792eff3220ea3ca822eb839ab2c9309e527dbf6f31e22e0831ba5088c952625a75c74"
           },
           "k": 0,
-          "shared_secret": "d3ac1e8f651a73d2e20b43cb73fd6997de5504afbc04a2d4546a92d0020ba2c6",
-          "t_k": "5c560301c50fa309ad43d0f82cd1af143f6e3769659c80e8c14a072331582ab1",
-          "onetime_pk": "b671487c1d275842f529f7a73a63a32a9a1a49e1dbabcac4058cc48626b6db31f48dc49e769a6f8076a9111ff14e964d",
-          "puzzle_hash": "23adba149dd9000d65e0f8e21b6975364cbe89a63caf56533df4b7664c21fbf5",
-          "spend_tweak": "5c560301c50fa309ad43d0f82cd1af143f6e3769659c80e8c14a072331582ab1",
-          "onetime_sk": "3c399c61ae130724903b3b650e936ff042b7646764289a33519e17100a89db37"
+          "ecdh_point": "aa15516b2b572ebedcd3c048c07189485f8374449923389534125e99763845700d6d84d8edaf73b6516874d9a798de09",
+          "t_k": "4fe606f09d9f66e5fd01801b940f4de9ef4d1349e9852b7b0d8091e102463990",
+          "onetime_pk": "a88fd29dd2165432a0f6376844519d8f0a81f0377fa8775c5e996d7d2140b10cbb2c92532da2eda54c5451126a7b2547",
+          "puzzle_hash": "c634e0e39d1eac60ca7c7b04b8a91ab9f045c44f5bc5555d91f115d0861789db",
+          "spend_tweak": "4fe606f09d9f66e5fd01801b940f4de9ef4d1349e9852b7b0d8091e102463990",
+          "onetime_sk": "2fc9a05086a2cb00dff8ea8875d10ec5f2964047e81144c59dd4a1cddb77ea16"
         },
         {
           "recipient": {
@@ -203,12 +203,12 @@
             "address_spend_pk": "8afc580192f44fab624f613369f792eff3220ea3ca822eb839ab2c9309e527dbf6f31e22e0831ba5088c952625a75c74"
           },
           "k": 1,
-          "shared_secret": "d3ac1e8f651a73d2e20b43cb73fd6997de5504afbc04a2d4546a92d0020ba2c6",
-          "t_k": "5b41459e4302fc14258a5ab9af5ac6b45946e83f5a2dadc031b3cb49e79fd899",
-          "onetime_pk": "97c5bddfec949ab9d30190a9ba4d64d12b47828ee2226e1556161c4082344fa9dd02849f93aa4cdb613e5522bbd08baf",
-          "puzzle_hash": "0dcde144401307ca3caa58239572e6ab3d0a7f09b4f5d8993d652081c2151f84",
-          "spend_tweak": "5b41459e4302fc14258a5ab9af5ac6b45946e83f5a2dadc031b3cb49e79fd899",
-          "onetime_sk": "3b24defe2c06602f0881c526911c87905c90153d58b9c70ac207db36c0d1891f"
+          "ecdh_point": "aa15516b2b572ebedcd3c048c07189485f8374449923389534125e99763845700d6d84d8edaf73b6516874d9a798de09",
+          "t_k": "5c1d1badd8ff5c8e707040a7329c18049684d03a4b8d46bbd6a95f05a3f7318a",
+          "onetime_pk": "89355d03439d5ec22cd62004ee0332fa8c90ba4ff0fbf5b7a146caa1ba48fcdf9ad7952c7142418a64088ed01ea5d74a",
+          "puzzle_hash": "cde51d0965f2da543fc7c13784321a65ec18c5deeecbf10a514d3c9d0b568039",
+          "spend_tweak": "5c1d1badd8ff5c8e707040a7329c18049684d03a4b8d46bbd6a95f05a3f7318a",
+          "onetime_sk": "3c00b50dc202c0a95367ab14145dd8e099cdfd384a19600666fd6ef27d28e210"
         }
       ]
     },
@@ -237,12 +237,12 @@
             "address_spend_pk": "a2c089434a6abae657b8e3a868f3d1b94299b141f3da6a6788f966b0856d68022bd58459d964b7514111529647ebd7e8"
           },
           "k": 0,
-          "shared_secret": "6b13c43195ded3d7e7366decb4c744e371b98a8cf757a9f9cbd784c644d079dc",
-          "t_k": "146540ede99c556f61907c7d0ae1e365aa91f3c116709ef64135a4ccecec0322",
-          "onetime_pk": "b51abe5a989379591b02288a376668ef4124f16b2a5629ba47bebcd4b2359af4c31428efa13f4bf4ac35ed0dd4805da0",
-          "puzzle_hash": "6e0d9f029ea7e8129bf4839d7e805dac5da5b9af5f51fe0374547ac24f8f5257",
-          "spend_tweak": "456bc38722450ca9c6bb16aed1a94d9d8dc15bba3b15ad2c8a5ec235f1de23a4",
-          "onetime_sk": "254f5ce70b4870c4a9b2811bb36b0e79910a88b839a1c6771ab2d222cb0fd42a"
+          "ecdh_point": "a1277e003c3d5bd62ff8f558ed6ca0532e35f6795c1d5038f34cad0862834198294eb34451158a156dec83b61b6dd2fa",
+          "t_k": "43c5f2c412be5ca15e606d8a1ef87dd8366f53ca2cc3034ec2c0920346cf0ec7",
+          "onetime_pk": "a1ecf6e96fa1960e861835cfc388c18b287352402200fb6ef07b36fce682756c424b45ca989b2d521792a2fca3f7fa82",
+          "puzzle_hash": "fb0527fcccdc06adceebdb27e951fa12ae65c3f4e3a10e0408f8584bc9fc3973",
+          "spend_tweak": "00dece0a21c9969390512fb3dc1e100ac5e117c05169b5860be9af6d4bc12f48",
+          "onetime_sk": "54b00ebd346a77f6a6827228c781a8ec1ce7e8c14ff42acf9c3dbf5924f2dfcf"
         }
       ]
     },
@@ -276,21 +276,20 @@
             "address_spend_pk": "8afc580192f44fab624f613369f792eff3220ea3ca822eb839ab2c9309e527dbf6f31e22e0831ba5088c952625a75c74"
           },
           "k": 0,
-          "shared_secret": "01841b8460fa34399d8754fe9b8fcaf70b85e01db1805461b82cf13832203672",
-          "t_k": "0a3db4ce82a33d3ab0c62c093854c492a7330ab81651ad4bba8a66ff9197bea1",
-          "onetime_pk": "b4f950e45ee3e209aab77a44002e171b84e07c3679459a43180a6f8593ee5df08d781ac663bc0548f9ed928cc7bb5451",
-          "puzzle_hash": "df83709ebd837a46717cfb59cc3c75de70606ffb5e3499c202339cf9a5a20dd4",
-          "spend_tweak": "0a3db4ce82a33d3ab0c62c093854c492a7330ab81651ad4bba8a66ff9197bea1",
-          "onetime_sk": "5e0ef58195441e9dc6f76e7e23b85d73fe39dbb914dc22954ade76eb6ac96f28",
           "ecdh_point": "8ebef7f5b6cb5969b75b90cccbc1afbbf293614a9029d627fc4ca9b3b0cba8b3b185052ffafacc0bee8b21fe21745718",
+          "t_k": "0d5ffd4a03c2acef5c39b67629d0ec0e5f3c4495a2c310fb0c8ee9a1423623db",
+          "onetime_pk": "ac327d8aea1f67a1fb4974d740c5f1b4a116e7b1d7f54386b352130d3b3d84d7693f4a899f83eef9ce9da8ad007e0988",
+          "puzzle_hash": "ab0528847001a333abd1e8d5df9079df45691c45d11d7ddf6b404dc7ceaf95f0",
+          "spend_tweak": "0d5ffd4a03c2acef5c39b67629d0ec0e5f3c4495a2c310fb0c8ee9a1423623db",
+          "onetime_sk": "61313dfd16638e52726af8eb153484efb6431596a14d86449ce2f98d1b67d462",
           "wrapper": {
             "asset_id": "a031232e72df4aa270c253a530b9b0d782d46ac7b5dad63c2aa37690bbb37f6d",
             "hidden_puzzle_hash": null
           },
           "amount": 1000,
-          "cat_inner_puzzle_hash": "df83709ebd837a46717cfb59cc3c75de70606ffb5e3499c202339cf9a5a20dd4",
-          "wrapped_puzzle_hash": "cf9f1b5dbf2bd67fa0bb69a554e38c0f2d53877fe565f34f16a16df9f6fa18e5",
-          "hint": "df83709ebd837a46717cfb59cc3c75de70606ffb5e3499c202339cf9a5a20dd4"
+          "cat_inner_puzzle_hash": "ab0528847001a333abd1e8d5df9079df45691c45d11d7ddf6b404dc7ceaf95f0",
+          "wrapped_puzzle_hash": "0386bbd028ae2df0c71c8cc447eda233413181cd71fe9bf069bc1d46f137a065",
+          "hint": "ab0528847001a333abd1e8d5df9079df45691c45d11d7ddf6b404dc7ceaf95f0"
         }
       ],
       "wrapper_list": [
@@ -339,21 +338,20 @@
             "address_spend_pk": "8afc580192f44fab624f613369f792eff3220ea3ca822eb839ab2c9309e527dbf6f31e22e0831ba5088c952625a75c74"
           },
           "k": 0,
-          "shared_secret": "2207bddb590ce67493fb17e9449db1076d1d25b95311078f49b25e9f5beefdc9",
-          "t_k": "36ab5511fcbca153ade0390d6519d6439d4b4eb87f7c06be558f077ce94694a5",
-          "onetime_pk": "8d543a60335bd03dafe2242ccc76be98b00d4b7e4097716dcfd04670e113ba9c18ed0a4bcc82478b7a57f3f237cc3542",
-          "puzzle_hash": "ef3c368004e398581f116b3003884d2ae06571e1960aa37fa417c9bf9c52e376",
-          "spend_tweak": "36ab5511fcbca153ade0390d6519d6439d4b4eb87f7c06be558f077ce94694a5",
-          "onetime_sk": "168eee71e5c0056e90d7a37a46db971fa0947bb67e082008e5e31769c278452b",
           "ecdh_point": "8e2f60ee1bf98b2cb73bf306325b037dbaa7ea60d864b0636ee0d1b50681aebe5e5f47535171c2a740088e55203983da",
+          "t_k": "0f86a30575591436b44854458975a475fd13877eac882454c341544414ba0350",
+          "onetime_pk": "84e246345c3eaaacd7ae17935519b723698ea97b7e35e449b7e57a6af7769446f314ff5d867fbded421a8a55a5b6e6cf",
+          "puzzle_hash": "dc1e11de4e8e4e4825d0d2589dfe758d8c0faefa2294a6608d73368b5c16c088",
+          "spend_tweak": "0f86a30575591436b44854458975a475fd13877eac882454c341544414ba0350",
+          "onetime_sk": "6357e3b887f9f599ca7996ba74d93d57541a587fab12999e5395642fedebb3d7",
           "wrapper": {
             "asset_id": "3feecf0ec93ab7762eba27d1643c3921535562e313e9c6b088ca3342860fd34a",
             "hidden_puzzle_hash": null
           },
           "amount": 1000,
-          "cat_inner_puzzle_hash": "ef3c368004e398581f116b3003884d2ae06571e1960aa37fa417c9bf9c52e376",
-          "wrapped_puzzle_hash": "ff51cf065acca7f5d35b43076d619ac9c8c3acb224423b6d7cf8c04392790278",
-          "hint": "ef3c368004e398581f116b3003884d2ae06571e1960aa37fa417c9bf9c52e376"
+          "cat_inner_puzzle_hash": "dc1e11de4e8e4e4825d0d2589dfe758d8c0faefa2294a6608d73368b5c16c088",
+          "wrapped_puzzle_hash": "a07eb9567bcf6c77b4f677829c02eaf9b2284f1d3902928b70a7c11cef42bd60",
+          "hint": "dc1e11de4e8e4e4825d0d2589dfe758d8c0faefa2294a6608d73368b5c16c088"
         },
         {
           "recipient": {
@@ -365,17 +363,16 @@
             "address_spend_pk": "8afc580192f44fab624f613369f792eff3220ea3ca822eb839ab2c9309e527dbf6f31e22e0831ba5088c952625a75c74"
           },
           "k": 1,
-          "shared_secret": "2207bddb590ce67493fb17e9449db1076d1d25b95311078f49b25e9f5beefdc9",
-          "t_k": "29f69dd82238d0cbb5c1419c0fd87c71421b3dd5d03041705f7d1baaca8d6f50",
-          "onetime_pk": "ab6e0b74ce24c54b895d708af3e8711a7060ad3e4f171b0bb43d9ba6bf52359fe4423c492bd5851e155f633ca5ddf137",
-          "puzzle_hash": "eeaa744b2b7edc1bc626f95f16673c0960840f0d7bbcd89771543bf289b1c01c",
-          "spend_tweak": "29f69dd82238d0cbb5c1419c0fd87c71421b3dd5d03041705f7d1baaca8d6f50",
-          "onetime_sk": "09da37380b3c34e698b8ac08f19a3d4d45646ad3cebc5abaefd12b97a3bf1fd6",
           "ecdh_point": "8e2f60ee1bf98b2cb73bf306325b037dbaa7ea60d864b0636ee0d1b50681aebe5e5f47535171c2a740088e55203983da",
+          "t_k": "0d22ececeffab7e895c1515fc945eef38da44d3b30aabfc992d9937e5f8ba2b7",
+          "onetime_pk": "a2df93d60e87fa211f31de4115ba6236a991fef22e42645aa4c04f4996b5ea65139fd658744cb2f33a5434bca8a9ed2c",
+          "puzzle_hash": "dd4bcc869f1ae690976a2bd3b65bcbc5bf74edddb6979a5cf6014ff3b412fecb",
+          "spend_tweak": "0d22ececeffab7e895c1515fc945eef38da44d3b30aabfc992d9937e5f8ba2b7",
+          "onetime_sk": "60f42da0029b994babf293d4b4a987d4e4ab1e3c2f353513232da36a38bd533e",
           "wrapper": null,
           "amount": 2000,
           "cat_inner_puzzle_hash": null,
-          "wrapped_puzzle_hash": "eeaa744b2b7edc1bc626f95f16673c0960840f0d7bbcd89771543bf289b1c01c",
+          "wrapped_puzzle_hash": "dd4bcc869f1ae690976a2bd3b65bcbc5bf74edddb6979a5cf6014ff3b412fecb",
           "hint": null
         }
       ],
@@ -388,7 +385,7 @@
       "negative_controls": {
         "detections_without_wrapper_list": 0,
         "core_only_tweak_point": "b0fe62fde53d99a0c0d2448bf2936725e0eb39f4672d9ab1e84507bb603345083b78ca4e26e8db545c10a98a34555bd9",
-        "core_only_puzzle_hash": "bd58a3a2e448d0df53d2709d26e43600efc2f43d322fd8f22b01c7411e42f544",
+        "core_only_puzzle_hash": "aaccca4db4dce4214013968f37afd880aefdd1f72e2db70104f48916a77da5d1",
         "detections_by_core_only_scanner": 0
       }
     },
@@ -422,21 +419,20 @@
             "address_spend_pk": "8afc580192f44fab624f613369f792eff3220ea3ca822eb839ab2c9309e527dbf6f31e22e0831ba5088c952625a75c74"
           },
           "k": 0,
-          "shared_secret": "da1a23ecf1059cfdc45c2d51f73b32804fcf5ba65eda6ca3b1b26765926a3253",
-          "t_k": "2c9a2d9f05fce869f6ec6022770f68394900334cf87e2d07962b81af58ab1a40",
-          "onetime_pk": "98f96f9c114611e129eac791ce04b7af4ace2389dc9e4a15d309773462670243e9a6245f74ddf704b924758a5a21aa72",
-          "puzzle_hash": "4d3fbd4e5db29059a9f9e94474510a2e96f9d4017845ab5cea58bed984aa04a1",
-          "spend_tweak": "2c9a2d9f05fce869f6ec6022770f68394900334cf87e2d07962b81af58ab1a40",
-          "onetime_sk": "0c7dc6feef004c84d9e3ca8f58d129154c49604af70a4652267f919c31dccac6",
           "ecdh_point": "b7bb2fc72fb649602bd584502bd7340eac552aac1d346555a0807667ab3bc45f5a9f5d7cc337d84f561fcdea81dc2b95",
+          "t_k": "243a3151236e114c0027d95562eceea3a8ed7f1a54bbcee834a3ede9c768d9dc",
+          "onetime_pk": "b78c66b71ef10561b784898ea4cdceb6f6cda949325ea83f876492717ef9469cba1f32312e27dd13c89556fb1f96b67a",
+          "puzzle_hash": "2cd352ed16100eace1dc6318a5f19914bad63dda3cfbfda8894d85eec3e09a83",
+          "spend_tweak": "243a3151236e114c0027d95562eceea3a8ed7f1a54bbcee834a3ede9c768d9dc",
+          "onetime_sk": "041dcab10c717566e31f43c244aeaf7fac36ac185347e832c4f7fdd6a09a8a62",
           "wrapper": {
             "asset_id": "c8bd63be5a809f7da4af2ff4c33be96ece3373aa596bec55c60c548c115ed011",
             "hidden_puzzle_hash": "e5380d52cb3751ed5b07ceb5dc8eaf48335196e6e2847159c77354fad8372c3e"
           },
           "amount": 1000,
-          "cat_inner_puzzle_hash": "05a3f42711fed22fe7e2000571e6ad35a958a74a16bfb7c68e7829a5f9ef00ef",
-          "wrapped_puzzle_hash": "87b7f0ce1f5ed425c958cad384eb45754a7d02c7cbaa42b5f2d929f2a7d6eb4c",
-          "hint": "4d3fbd4e5db29059a9f9e94474510a2e96f9d4017845ab5cea58bed984aa04a1"
+          "cat_inner_puzzle_hash": "9b8794c20b779bf1804e20f82a52054a85b9dde4f45534f762b3731b2e350edc",
+          "wrapped_puzzle_hash": "714225004deb0ac2e88a4a95572d61deaa8b49677149d4127793668a0462cb24",
+          "hint": "2cd352ed16100eace1dc6318a5f19914bad63dda3cfbfda8894d85eec3e09a83"
         }
       ],
       "wrapper_list": [
@@ -447,7 +443,7 @@
       ],
       "negative_controls": {
         "detections_without_wrapper_list": 0,
-        "plain_cat_wrapped_puzzle_hash": "5bc561afde1054b263ecb5934acad1c93ed684eaac55b978bf343732619be916",
+        "plain_cat_wrapped_puzzle_hash": "bb1022a2ff5bfa334b5b56cfbbab0c7e1d75ef4e8532a9f11ae30461a4d4004b",
         "detections_with_plain_cat_wrapper": 0,
         "hidden_path_is_eligible": false
       }
@@ -489,23 +485,22 @@
             "address_spend_pk": "8afc580192f44fab624f613369f792eff3220ea3ca822eb839ab2c9309e527dbf6f31e22e0831ba5088c952625a75c74"
           },
           "k": 0,
-          "shared_secret": "d0e25749037ad31627684ec1e4269937143e7b22ced0e30f12b70e787cd5ec82",
-          "t_k": "31634d0fc60f61a19b98b1f466fa7db9d00aa7cde3ce4e753d8e39292a0ad05f",
-          "onetime_pk": "b5614d7ac4c8cb55dd3c1918e0036b70cb2fcb925e4ce1be8637f41175f1b908a98e74744f87fb5af60731134228e986",
-          "puzzle_hash": "6d218522df54868d7e913a8d4b3475289713b3fbbc01763e807e4ab57e900961",
-          "spend_tweak": "31634d0fc60f61a19b98b1f466fa7db9d00aa7cde3ce4e753d8e39292a0ad05f",
-          "onetime_sk": "1146e66faf12c5bc7e901c6148bc3e95d353d4cbe25a67bfcde24916033c80e5",
           "ecdh_point": "85ced98c47f8916671e26a883cc6c9a2625055316004a3c9a4fafda7e1a5c8192db78afbcc550662204d441d5be2c327",
+          "t_k": "40a5e560dfda940cd07a0cf51f306a4dd455f62b68dceb417d305542d56f5b77",
+          "onetime_pk": "ad07a709c9ca97735c906c8dd3fe2d4316431df0c60c1f6eb557d8b0ac7ac4fa17926032b080049f63b3d54700b8bdbf",
+          "puzzle_hash": "2a32b2c963b9febe2a0fd48f18b9bdf9ca6721c3ef429a3c693feff008ea99c2",
+          "spend_tweak": "40a5e560dfda940cd07a0cf51f306a4dd455f62b68dceb417d305542d56f5b77",
+          "onetime_sk": "20897ec0c8ddf827b371776200f22b29d79f23296769048c0d84652faea10bfd",
           "wrapper": {
             "asset_id": "3a4bb549cd71af49426e287cc910aaca72b2653bfae20540f24d666f4eb40d82",
             "hidden_puzzle_hash": null
           },
           "amount": 1000,
-          "cat_inner_puzzle_hash": "6d218522df54868d7e913a8d4b3475289713b3fbbc01763e807e4ab57e900961",
-          "wrapped_puzzle_hash": "41a03ba9794804ad355a23e9385eb3eba2c3e090a8eff0b714a58b371133a8f5",
-          "hint": "6d218522df54868d7e913a8d4b3475289713b3fbbc01763e807e4ab57e900961",
+          "cat_inner_puzzle_hash": "2a32b2c963b9febe2a0fd48f18b9bdf9ca6721c3ef429a3c693feff008ea99c2",
+          "wrapped_puzzle_hash": "923acce1408c2cfdc7b72a03a8ab7e090e8bc3edc0a0af4bc9431a2bba3ad8cf",
+          "hint": "2a32b2c963b9febe2a0fd48f18b9bdf9ca6721c3ef429a3c693feff008ea99c2",
           "settled": true,
-          "payment": "ffa06d218522df54868d7e913a8d4b3475289713b3fbbc01763e807e4ab57e900961ff8203e8ffffa06d218522df54868d7e913a8d4b3475289713b3fbbc01763e807e4ab57e9009618080"
+          "payment": "ffa02a32b2c963b9febe2a0fd48f18b9bdf9ca6721c3ef429a3c693feff008ea99c2ff8203e8ffffa02a32b2c963b9febe2a0fd48f18b9bdf9ca6721c3ef429a3c693feff008ea99c28080"
         },
         {
           "recipient": {
@@ -517,17 +512,16 @@
             "address_spend_pk": "a2c089434a6abae657b8e3a868f3d1b94299b141f3da6a6788f966b0856d68022bd58459d964b7514111529647ebd7e8"
           },
           "k": 1,
-          "shared_secret": "d0e25749037ad31627684ec1e4269937143e7b22ced0e30f12b70e787cd5ec82",
-          "t_k": "3e6315fadacd48463427cdc85f28c69bfd2ff952ce5d58b0edc3469b2afeaa83",
-          "onetime_pk": "a91f67c9abfb21c54423db52de4340d839d129e87f841776dbff9034e6e527f4a8bcdeb8ed25bdeb637e7d6365fc29d8",
-          "puzzle_hash": "d9ba60e1d59601e7c5fead8e866848a6626552e0a7713d27c0373956dbf2e1cd",
-          "spend_tweak": "6f6998941375ff80995267fa25f030d3e05f614bf30266e736ec64042ff0cb05",
-          "onetime_sk": "4f4d31f3fc79639b7c49d26707b1f1afe3a88e49f18e8031c74073f109227b8b",
           "ecdh_point": "85ced98c47f8916671e26a883cc6c9a2625055316004a3c9a4fafda7e1a5c8192db78afbcc550662204d441d5be2c327",
+          "t_k": "18b6f656aca5d0fed6bca77b073c56fce3631ca46dc13e400a72eb5c8534fb5e",
+          "onetime_pk": "8e92f07f9f207fbc2625d25d8e5c710ab264a832a0ac4c453585467a5ff827640a1e421522a6a2e1afb87b71571792ed",
+          "puzzle_hash": "2385dd069acccb003f0fb6a4feca6ac6ca15bbb32d8615b3701d22830bd2bba2",
+          "spend_tweak": "49bd78efe54e88393be741acce03c134c692849d92664c76539c08c58a271be0",
+          "onetime_sk": "29a1124fce51ec541edeac19afc58210c9dbb19b90f265c0e3f018b26358cc66",
           "wrapper": null,
           "amount": 500,
           "cat_inner_puzzle_hash": null,
-          "wrapped_puzzle_hash": "d9ba60e1d59601e7c5fead8e866848a6626552e0a7713d27c0373956dbf2e1cd",
+          "wrapped_puzzle_hash": "2385dd069acccb003f0fb6a4feca6ac6ca15bbb32d8615b3701d22830bd2bba2",
           "hint": null,
           "settled": false,
           "payment": null
@@ -542,21 +536,21 @@
           },
           "settlement_puzzle_hash": "36f8ca158558fd2049b08295ee4dff2b6b624ea1b6228e912c2dd608f5c5e9b4",
           "payments": [
-            "ffa06d218522df54868d7e913a8d4b3475289713b3fbbc01763e807e4ab57e900961ff8203e8ffffa06d218522df54868d7e913a8d4b3475289713b3fbbc01763e807e4ab57e9009618080"
+            "ffa02a32b2c963b9febe2a0fd48f18b9bdf9ca6721c3ef429a3c693feff008ea99c2ff8203e8ffffa02a32b2c963b9febe2a0fd48f18b9bdf9ca6721c3ef429a3c693feff008ea99c28080"
           ],
-          "notarized_payment": "ffa0b9a9abea3520fae21a44ab4b93fda17c63b920928d89a45368c9ab82144a71dfffffa06d218522df54868d7e913a8d4b3475289713b3fbbc01763e807e4ab57e900961ff8203e8ffffa06d218522df54868d7e913a8d4b3475289713b3fbbc01763e807e4ab57e900961808080",
-          "notarized_tree_hash": "6c38654f4f85d23cfc4af64f3f0f56f9e6b4bb329a976fdbb9a65ad181fc05bf",
-          "announcement": "60640242d3fbc7a0c9be0dbdacc4dd3d2df7f2af58ec04a819dcb6e8ca2effa1"
+          "notarized_payment": "ffa0b9a9abea3520fae21a44ab4b93fda17c63b920928d89a45368c9ab82144a71dfffffa02a32b2c963b9febe2a0fd48f18b9bdf9ca6721c3ef429a3c693feff008ea99c2ff8203e8ffffa02a32b2c963b9febe2a0fd48f18b9bdf9ca6721c3ef429a3c693feff008ea99c2808080",
+          "notarized_tree_hash": "19e6a773e9af8eda96f3d1919d8675769a0ace8d7fc3c79ce1cc60e9caf2e12f",
+          "announcement": "9b58c1e5a8f480b595a617b83fad0145bdd76609f2bb701ddd076bf5dc9af79b"
         }
       ],
       "settlement_outputs": [
-        "41a03ba9794804ad355a23e9385eb3eba2c3e090a8eff0b714a58b371133a8f5"
+        "923acce1408c2cfdc7b72a03a8ab7e090e8bc3edc0a0af4bc9431a2bba3ad8cf"
       ],
       "assertions": [
-        "60640242d3fbc7a0c9be0dbdacc4dd3d2df7f2af58ec04a819dcb6e8ca2effa1"
+        "9b58c1e5a8f480b595a617b83fad0145bdd76609f2bb701ddd076bf5dc9af79b"
       ],
       "group_outputs": [
-        "d9ba60e1d59601e7c5fead8e866848a6626552e0a7713d27c0373956dbf2e1cd"
+        "2385dd069acccb003f0fb6a4feca6ac6ca15bbb32d8615b3701d22830bd2bba2"
       ],
       "wrapper_list": [
         {
@@ -566,7 +560,7 @@
       ],
       "negative_controls": {
         "detections_without_wrapper_list": 0,
-        "no_memo_announcement": "ba71432cbd350fbe8adce828ba6ce55023e361975b80ba07642a9a8b06304ef1"
+        "no_memo_announcement": "b110b12caf0480f58526acdea2276bd8a1beca007fe633dea82f4ee5f2377735"
       }
     },
     {
@@ -601,20 +595,19 @@
             "address_spend_pk": "99c454a391281b0c0c25ca8175d93ba9d6c4ce9dabe5a25e28b38c2e9ce66aabe50a73f64a477b212ce110dac1e79813"
           },
           "k": 0,
-          "shared_secret": "7a3a1f65834e43d95f2ad90005f6990e05072406ee466b13bf6fe9185015f7b4",
-          "t_k": "34d1f8b2dc3732a529e99970eb4515073a71bbf985138d1e3a85f8c8ce41437a",
-          "onetime_pk": "8cee5160077cfe025cf2b14a49f03a709bccb0eae33dfd1f2e396c57adf9a0565bd485f4f9133a3ad2352a3e0a9ffe2b",
-          "puzzle_hash": "2754c0209a74cd3480c536733205df4a668f1848ef12979ef0a548c79f931e43",
-          "spend_tweak": "34d1f8b2dc3732a529e99970eb4515073a71bbf985138d1e3a85f8c8ce41437a",
-          "onetime_sk": "31dffeebea52e3b55638cd37d7164429bac41d7b81b325db047bddfd375e6438",
           "ecdh_point": "819aeaa4cbcacad7bb432c82daa00dd7649ae2cee3732c40831cc1fcb5e9b339f836228cae2a49e863305687a6da0945",
+          "t_k": "1e816f8213fb03ec08ca97351505fc6c5df9a58d7e26e4f60b862ca60acbf25a",
+          "onetime_pk": "810ad2a6ac702f7b856f8d885cdff5c56ab2b6aaeb0d8f31b3be34e6b33612bd43a9b5552aeb836cd7014641d0d09216",
+          "puzzle_hash": "67d70e96068b9858ef0d2aedabc89ab43c1c3a433b5ac5ca16860f5db95cda77",
+          "spend_tweak": "1e816f8213fb03ec08ca97351505fc6c5df9a58d7e26e4f60b862ca60acbf25a",
+          "onetime_sk": "1b8f75bb2216b4fc3519cafc00d72b8ede4c070f7ac67db2d57c11da73e91318",
           "wrapper": null,
           "amount": 1000,
           "cat_inner_puzzle_hash": null,
-          "wrapped_puzzle_hash": "2754c0209a74cd3480c536733205df4a668f1848ef12979ef0a548c79f931e43",
+          "wrapped_puzzle_hash": "67d70e96068b9858ef0d2aedabc89ab43c1c3a433b5ac5ca16860f5db95cda77",
           "hint": null,
           "settled": true,
-          "payment": "ffa02754c0209a74cd3480c536733205df4a668f1848ef12979ef0a548c79f931e43ff8203e8ff8080"
+          "payment": "ffa067d70e96068b9858ef0d2aedabc89ab43c1c3a433b5ac5ca16860f5db95cda77ff8203e8ff8080"
         },
         {
           "recipient": {
@@ -626,21 +619,20 @@
             "address_spend_pk": "a2e42c656cc578a76eb3d6ac2a7d9f3676008c0188545d5d0cfa0607a326d37255be8b40488a2562383486efc4bd490c"
           },
           "k": 1,
-          "shared_secret": "7a3a1f65834e43d95f2ad90005f6990e05072406ee466b13bf6fe9185015f7b4",
-          "t_k": "1cd245bfe3120acc3a9c482a6b331a816c2e01e3704da9166ca9102a55cdbd2c",
-          "onetime_pk": "97b0ee6340d8f53ce8e3cae5a7fb40a747b779042ed1b63b0a80ded1ea97fa179092ae2989740efe131c0f40f2001e86",
-          "puzzle_hash": "ed055dfd8382d34f7c91d1fd4410465d6b00df6f2f756a29d206ddf001b6c1ce",
-          "spend_tweak": "647e99aa38732a9adffd4f618d7f6eb7da7d72f737805ca6e841050e324a0d83",
-          "onetime_sk": "618c9fe3468edbab0c4c832879509dda5acfd479341ff563b236ea429b672e41",
           "ecdh_point": "819aeaa4cbcacad7bb432c82daa00dd7649ae2cee3732c40831cc1fcb5e9b339f836228cae2a49e863305687a6da0945",
+          "t_k": "1f4d52b02f3b39d97d6e22f77771686d7141d2ec5adb769d26c7b304bd06a795",
+          "onetime_pk": "956ad94590cdfa6e2400d0df72c9cfab04dc2439e032f9c5670480280cf4cd8b8f299fb7deed19bf3bccdb9ca7e5229a",
+          "puzzle_hash": "b58cc2a27a68f588e55442dd8d25b6aba54077315d6b9046498580b84f31f9e8",
+          "spend_tweak": "66f9a69a849c59a822cf2a2e99bdbca3df914400220e2a2da25fa7e89982f7ec",
+          "onetime_sk": "6407acd392b80ab84f1e5df5858eebc65fe3a5821eadc2ea6c558d1d02a018aa",
           "wrapper": {
             "asset_id": "8f5f6b8e358469d35f2784fe43f976e3a6f676e498472983138d2ed819142241",
             "hidden_puzzle_hash": null
           },
           "amount": 500,
-          "cat_inner_puzzle_hash": "ed055dfd8382d34f7c91d1fd4410465d6b00df6f2f756a29d206ddf001b6c1ce",
-          "wrapped_puzzle_hash": "759de663f5f22693463d00d76aab01b4983770eb1a8af8ad9ee4737a89ffb2e4",
-          "hint": "ed055dfd8382d34f7c91d1fd4410465d6b00df6f2f756a29d206ddf001b6c1ce",
+          "cat_inner_puzzle_hash": "b58cc2a27a68f588e55442dd8d25b6aba54077315d6b9046498580b84f31f9e8",
+          "wrapped_puzzle_hash": "b9f3dad377a578651ed685f4fdfd8b9f18515789e64ba84f3113d238cd581c00",
+          "hint": "b58cc2a27a68f588e55442dd8d25b6aba54077315d6b9046498580b84f31f9e8",
           "settled": false,
           "payment": null
         }
@@ -651,21 +643,21 @@
           "wrapper": null,
           "settlement_puzzle_hash": "cfbfdeed5c4ca2de3d0bf520b9cb4bb7743a359bd2e6a188d19ce7dffc21d3e7",
           "payments": [
-            "ffa02754c0209a74cd3480c536733205df4a668f1848ef12979ef0a548c79f931e43ff8203e8ff8080"
+            "ffa067d70e96068b9858ef0d2aedabc89ab43c1c3a433b5ac5ca16860f5db95cda77ff8203e8ff8080"
           ],
-          "notarized_payment": "ffa047c972587fd915b786e9bcc6af089725c874e5d7111e81c65dc2d0b2130e7fa8ffffa02754c0209a74cd3480c536733205df4a668f1848ef12979ef0a548c79f931e43ff8203e8ff808080",
-          "notarized_tree_hash": "11f6b59afc65725990f1c6a7a74b5578ade1bbeb308aba9f2972550b792c22fb",
-          "announcement": "9f6cba930d64f453224cd46719948e03fac4f210838e0fcff954ec558641c4ef"
+          "notarized_payment": "ffa047c972587fd915b786e9bcc6af089725c874e5d7111e81c65dc2d0b2130e7fa8ffffa067d70e96068b9858ef0d2aedabc89ab43c1c3a433b5ac5ca16860f5db95cda77ff8203e8ff808080",
+          "notarized_tree_hash": "ff54fc868fb13dc6d93d0774a553cb5e8e0993cad1a35185c426b187bd7a91ed",
+          "announcement": "780e1889233c4c595ee1ed06ca653370f5d99378abace56c291bebe01331908e"
         }
       ],
       "settlement_outputs": [
-        "2754c0209a74cd3480c536733205df4a668f1848ef12979ef0a548c79f931e43"
+        "67d70e96068b9858ef0d2aedabc89ab43c1c3a433b5ac5ca16860f5db95cda77"
       ],
       "assertions": [
-        "9f6cba930d64f453224cd46719948e03fac4f210838e0fcff954ec558641c4ef"
+        "780e1889233c4c595ee1ed06ca653370f5d99378abace56c291bebe01331908e"
       ],
       "group_outputs": [
-        "759de663f5f22693463d00d76aab01b4983770eb1a8af8ad9ee4737a89ffb2e4"
+        "b9f3dad377a578651ed685f4fdfd8b9f18515789e64ba84f3113d238cd581c00"
       ],
       "wrapper_list": [
         {
@@ -675,7 +667,7 @@
       ],
       "negative_controls": {
         "detections_without_wrapper_list": 1,
-        "no_memo_announcement": "0fe41e1d15a42fafe10f400748878de6aeb5df1a77f7d5aa60adb524f44a6e5c"
+        "no_memo_announcement": "ab30998b50ee915f2bcb5a7dc0502b8242fbd96db21fd7a536c6c7ce9e603b0e"
       },
       "two_payments_in_one_asset": {
         "other_payments": [
@@ -687,14 +679,14 @@
           }
         ],
         "payments": [
-          "ffa02754c0209a74cd3480c536733205df4a668f1848ef12979ef0a548c79f931e43ff8203e8ff8080",
+          "ffa067d70e96068b9858ef0d2aedabc89ab43c1c3a433b5ac5ca16860f5db95cda77ff8203e8ff8080",
           "ffa075e9dd79323c3a82d5a4570b3b1364d91ef9c9582062792a44eb6032d86e1cb6ff8200faff8080"
         ],
-        "notarized_payment": "ffa047c972587fd915b786e9bcc6af089725c874e5d7111e81c65dc2d0b2130e7fa8ffffa02754c0209a74cd3480c536733205df4a668f1848ef12979ef0a548c79f931e43ff8203e8ff8080ffffa075e9dd79323c3a82d5a4570b3b1364d91ef9c9582062792a44eb6032d86e1cb6ff8200faff808080",
-        "notarized_tree_hash": "9ac31436afe6849d41ff8e7f15c804495f87247e7377067b481ad612e0444edd",
-        "announcement": "8e239888d9fb7ee6c0d1229f74b169294f46581e59cdfc8aac65cd8468b66049",
+        "notarized_payment": "ffa047c972587fd915b786e9bcc6af089725c874e5d7111e81c65dc2d0b2130e7fa8ffffa067d70e96068b9858ef0d2aedabc89ab43c1c3a433b5ac5ca16860f5db95cda77ff8203e8ff8080ffffa075e9dd79323c3a82d5a4570b3b1364d91ef9c9582062792a44eb6032d86e1cb6ff8200faff808080",
+        "notarized_tree_hash": "7499f8ec302440fc6b46ac8b8baa863b2e2761ad027cbf9ae440fc8b22c0ba39",
+        "announcement": "3316e1d788f32653efff2311e406e7a40d53d67482fe117fb95d1a160d54dc97",
         "per_payment_announcements": [
-          "9f6cba930d64f453224cd46719948e03fac4f210838e0fcff954ec558641c4ef",
+          "780e1889233c4c595ee1ed06ca653370f5d99378abace56c291bebe01331908e",
           "4279bc89495bbc1c0e98d6a74b67d277f5765976ac37af4a98ef4f0d396b2586"
         ]
       }

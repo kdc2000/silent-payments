@@ -51,7 +51,7 @@ const VECTORS_PATH: &str = concat!(
 
 /// sha256 of the block vector file, also pinned in
 /// `pure-python/tests/test_block_vectors.py` and `.github/workflows/ci.yml`.
-const VECTORS_SHA256: &str = "f151edf66bc9810f1ba9a77f94ee58af146e5eb27a360c6701b9a1c0ceed89a2";
+const VECTORS_SHA256: &str = "048f2e469be26bb5a0598ba884db90d63740d8449fa137f026d805c2038d27a9";
 
 /// The vectors of the file, in order.
 const NAMES: [&str; 18] = [

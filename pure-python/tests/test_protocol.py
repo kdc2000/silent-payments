@@ -180,7 +180,7 @@ def test_scan_spend_separation():
     input_hash_times_A = scalar_mult_g1(input_hash, sender_pk)
     scan_scalar = int.from_bytes(bytes(scan_sk), "big")
     ecdh_point = scalar_mult_g1(scan_scalar, input_hash_times_A)
-    ss_scanner = hashlib.sha256(bytes(ecdh_point)).digest()
+    ss_scanner = bytes(ecdh_point)
 
     # ECDH commutativity: sender and scanner produce same shared secret
     assert ss_sender == ss_scanner
@@ -212,7 +212,7 @@ def test_ecdh_commutativity():
     input_hash_times_A = scalar_mult_g1(input_hash, pk_a)
     b_scalar = int.from_bytes(bytes(sk_b), "big")
     ecdh_point = scalar_mult_g1(b_scalar, input_hash_times_A)
-    ss_scanner = hashlib.sha256(bytes(ecdh_point)).digest()
+    ss_scanner = bytes(ecdh_point)
 
     assert ss_sender == ss_scanner
 
@@ -671,7 +671,7 @@ def test_multi_input_ecdh_commutativity():
     input_hash_times_A = scalar_mult_g1(input_hash, agg_pk)
     scan_scalar = int.from_bytes(bytes(scan_sk), "big")
     ecdh_point = scalar_mult_g1(scan_scalar, input_hash_times_A)
-    ss_scanner = hashlib.sha256(bytes(ecdh_point)).digest()
+    ss_scanner = bytes(ecdh_point)
 
     assert ss_sender == ss_scanner
 

@@ -1085,9 +1085,9 @@ mod tests {
     const TV1_SPEND_SK: &str = "53d140b312a0e16316314274eb6398e15706d100fe8a754990540febd931b087";
     const TV1_SENDER_PK: &str = "8d9a5ed9c9b1a58476b07262007c636d775f2a33f0533737f3b3b0eaf99a8c0c51b3f2d87dc03a657e07f1828ab760fa";
     const TV1_INPUT_HASH: &str = "38a1c8379cceb0fbebfdf3016707e54a1c7e9d21afb9489b9cc58f6055cc9411";
-    const TV1_PH: &str = "23adba149dd9000d65e0f8e21b6975364cbe89a63caf56533df4b7664c21fbf5";
-    const TV1_T0: &str = "5c560301c50fa309ad43d0f82cd1af143f6e3769659c80e8c14a072331582ab1";
-    const TV1_ONETIME_SK: &str = "3c399c61ae130724903b3b650e936ff042b7646764289a33519e17100a89db37";
+    const TV1_PH: &str = "c634e0e39d1eac60ca7c7b04b8a91ab9f045c44f5bc5555d91f115d0861789db";
+    const TV1_T0: &str = "4fe606f09d9f66e5fd01801b940f4de9ef4d1349e9852b7b0d8091e102463990";
+    const TV1_ONETIME_SK: &str = "2fc9a05086a2cb00dff8ea8875d10ec5f2964047e81144c59dd4a1cddb77ea16";
 
     fn sk(hex_str: &str) -> SecretKey {
         let bytes: [u8; 32] = hex::decode(hex_str).unwrap().try_into().unwrap();

@@ -96,19 +96,19 @@ def test_vector_1_single_output():
     assert bytes(ecdh_point).hex() == "aa15516b2b572ebedcd3c048c07189485f8374449923389534125e99763845700d6d84d8edaf73b6516874d9a798de09"
 
     shared_secret = compute_shared_secret_full(sender_syn_sk, scan_pk, input_hash)
-    assert shared_secret.hex() == "d3ac1e8f651a73d2e20b43cb73fd6997de5504afbc04a2d4546a92d0020ba2c6"
+    assert shared_secret.hex() == "aa15516b2b572ebedcd3c048c07189485f8374449923389534125e99763845700d6d84d8edaf73b6516874d9a798de09"
 
     tweak = derive_output_tweak(shared_secret, 0)
-    assert hex(tweak) == "0x5c560301c50fa309ad43d0f82cd1af143f6e3769659c80e8c14a072331582ab1"
+    assert hex(tweak) == "0x4fe606f09d9f66e5fd01801b940f4de9ef4d1349e9852b7b0d8091e102463990"
 
     onetime_pk = derive_onetime_pk_full(spend_pk, tweak)
-    assert bytes(onetime_pk).hex() == "b671487c1d275842f529f7a73a63a32a9a1a49e1dbabcac4058cc48626b6db31f48dc49e769a6f8076a9111ff14e964d"
+    assert bytes(onetime_pk).hex() == "a88fd29dd2165432a0f6376844519d8f0a81f0377fa8775c5e996d7d2140b10cbb2c92532da2eda54c5451126a7b2547"
 
     puzzle_hash = puzzle_hash_for_pk(onetime_pk)
-    assert puzzle_hash.hex() == "23adba149dd9000d65e0f8e21b6975364cbe89a63caf56533df4b7664c21fbf5"
+    assert puzzle_hash.hex() == "c634e0e39d1eac60ca7c7b04b8a91ab9f045c44f5bc5555d91f115d0861789db"
 
     address = puzzle_hash_to_address(puzzle_hash)
-    assert address == "txch1ywkm59yamyqq6e0qlr3pk6t4xextazdx8jh4v5ea7jmkvnppl06swd5m0t"
+    assert address == "txch1cc6wpcuar6kxpjnu0vzt32g6h8cyt3z0t0z42hv37y2appsh38dszljxrl"
 
     # --- Verification ---
     # Scanner using b_scan + A produces the same puzzle hash
@@ -121,7 +121,7 @@ def test_vector_1_single_output():
 
     # Recipient derives spending key from b_spend + t_0
     onetime_sk = derive_onetime_sk_full(spend_sk, detected[0]["spend_tweak"])
-    assert bytes(onetime_sk).hex() == "3c399c61ae130724903b3b650e936ff042b7646764289a33519e17100a89db37"
+    assert bytes(onetime_sk).hex() == "2fc9a05086a2cb00dff8ea8875d10ec5f2964047e81144c59dd4a1cddb77ea16"
     assert onetime_sk.get_g1() == onetime_pk
 
 
@@ -161,35 +161,35 @@ def test_vector_2_multi_output():
 
     # Recipient A shared secret (same B_scan as vector 1)
     shared_secret_a = compute_shared_secret_full(sender_syn_sk, scan_pk_a, input_hash)
-    assert shared_secret_a.hex() == "e9b20a7df882357c76abb4b5f87dcfc9a64cda6413c85f61efa1c4e81e1be50d"
+    assert shared_secret_a.hex() == "b3a1054387becefcca3549f7f3190b8b7f7de340f771a9a3579c132a44688f613ac18339e043d1efdfd2358d03933581"
 
     tweak_a = derive_output_tweak(shared_secret_a, 0)
-    assert hex(tweak_a) == "0x13682ff0957fce11761842863c1658c4cfe9dad4b312fb5fcd71f66567d33d9b"
+    assert hex(tweak_a) == "0x198c4af3338a1e6bb69cc5db6da4e396b0dc2168661faed2a97f02b8c7ec984c"
 
     onetime_pk_a = derive_onetime_pk_full(spend_pk_a, tweak_a)
-    assert bytes(onetime_pk_a).hex() == "97b332699dfd7741b3f0c8bf1e1a0edef3b4ad7a092a8f38d74f17216cfb1d0f5abe7d853f8e3223407be827c9c3aaa8"
+    assert bytes(onetime_pk_a).hex() == "b88ede672effe36f00c0edee93988b380d7921f32f368997767ba40f17764b63dbabe692eab367c50fdc785a480a1724"
 
     puzzle_hash_a = puzzle_hash_for_pk(onetime_pk_a)
-    assert puzzle_hash_a.hex() == "596275d286042c639d97e3765fe89d0e5554ac250e0fb4c594a9165017c0a9e5"
+    assert puzzle_hash_a.hex() == "307723ef25c57a2f1cbe72befc6405b45b6fe14bbc805f96f247bcc8932241ae"
 
     address_a = puzzle_hash_to_address(puzzle_hash_a)
-    assert address_a == "txch1t938t55xqskx88vhudm9l6yape24ftp9pc8mf3v54yt9q97q48jsqly0xr"
+    assert address_a == "txch1xpmj8me9c4az7897w2l0ceq9k3dklc2thjq9l9hjg77v3yezgxhq9g63ch"
 
     # Recipient B shared secret (different B_scan)
     shared_secret_b = compute_shared_secret_full(sender_syn_sk, scan_pk_b, input_hash)
-    assert shared_secret_b.hex() == "1450c748a04e4925bf34d0ef09e21fd1dab0eb0a3675efcb5b2da66d813c06e9"
+    assert shared_secret_b.hex() == "8d81310a8aff8d1f15f2f5a828a9299a0031198e18ba556297bb6a618ec6df960bae6d49118c62005a004341868f1890"
 
     tweak_b = derive_output_tweak(shared_secret_b, 0)
-    assert hex(tweak_b) == "0x21d2901f3189dc8def5c5a29e84933a5543ceabd131653dd2ea1951523045976"
+    assert hex(tweak_b) == "0x667c974bebcc23e39416c28c2a53e6dc6a9148ad50359e34f621a94ff0512b3f"
 
     onetime_pk_b = derive_onetime_pk_full(spend_pk_b, tweak_b)
-    assert bytes(onetime_pk_b).hex() == "a2557b2b6029fcc6783e8447588311a06b5d3dcad132a318d40bf0d6114595dd3d14fd58fe6f6c88dfa190aaa6bef873"
+    assert bytes(onetime_pk_b).hex() == "aaa94c1c15da630beccd712c0683a53317d91367c11aa5ffa9fd0af51d1a7a09d427e281308357d70a2b6610f3642a0c"
 
     puzzle_hash_b = puzzle_hash_for_pk(onetime_pk_b)
-    assert puzzle_hash_b.hex() == "65249bcb907c9a6fac2e14499f6220cc24ba9359767d680c19405da06b69b263"
+    assert puzzle_hash_b.hex() == "a7c58d91f781cdf1671a4fbcc696243fc1706e2a8f4000de812625dafec6b564"
 
     address_b = puzzle_hash_to_address(puzzle_hash_b)
-    assert address_b == "txch1v5jfhjus0jdxltpwz3ye7c3qesjt4y6ewe7ksrqegpw6q6mfkf3s0xpfcj"
+    assert address_b == "txch15lzcmy0hs8xlzec6f77vd93y8lqhqm323aqqph5pycja4lkxk4jqw5dznv"
 
     # Different recipients get different puzzle hashes and shared secrets
     assert puzzle_hash_a != puzzle_hash_b
@@ -257,19 +257,19 @@ def test_vector_3_labeled_payment():
     assert hex(input_hash) == "0x58a1875602949aa6bfaf9cb4837957e7175ffb0b14422dbc8d371799f98e66f5"
 
     shared_secret = compute_shared_secret_full(sender_syn_sk, scan_pk, input_hash)
-    assert shared_secret.hex() == "3d1eabb622c40142d4b2557fc222a22cd93d98550255cecb2b6a84985f49215d"
+    assert shared_secret.hex() == "8de66b590d241eb2f9a09626c8a662b4890d593b83480d96f0448db07e24201a68c4e583a5c4c4153c2c51b8d935438e"
 
     tweak = derive_output_tweak(shared_secret, 0)
-    assert hex(tweak) == "0x301e842ace534f7de854dcc5a48a656d7e9a6d8b8f93db9fb8277f4d1889bdf1"
+    assert hex(tweak) == "0x16d9ff68c557fd06106adcb61c32ccb9909c577e659386e952d12318c65e60b9"
 
     onetime_pk = derive_onetime_pk_full(labeled_spend_pk, tweak)
-    assert bytes(onetime_pk).hex() == "97e7466509081a3ed6e50ba0231a6fa1b48d8c910ac6ec933e26cd5091569c615f299726c91a730dbf51a26cb249f17c"
+    assert bytes(onetime_pk).hex() == "909a3232f7fc744df287a0867fb3023648589b3d13321ecb6270c4ae2198f5f6a96828ee25f7a2c294b066bd4f688169"
 
     puzzle_hash = puzzle_hash_for_pk(onetime_pk)
-    assert puzzle_hash.hex() == "ba271d218d487e8e5dc994a09a8580e1e8a0559a615bd5805cff11b5a343441c"
+    assert puzzle_hash.hex() == "b7712704c5dd8705669c6ee42eaa3bedb061e6cc6fd2e8af7f9768ced57a0dda"
 
     address = puzzle_hash_to_address(puzzle_hash)
-    assert address == "txch1hgn36gvdfplguhwfjjsf4pvqu852q4v6v9datqzulugmtg6rgswqpr9rsm"
+    assert address == "txch1kacjwpx9mkrs2e5udmjza23makcxrekvdlfw3tmlja5va4t6phdqsfsjt8"
 
     # --- Label Detection via Scanning ---
     labels_dict = {bytes(label_pk): 1}
@@ -284,7 +284,7 @@ def test_vector_3_labeled_payment():
 
     # --- Labeled Spending Key Derivation ---
     onetime_sk_base = derive_onetime_sk_full(spend_sk, detected[0]["t_k"])
-    assert bytes(onetime_sk_base).hex() == "10021d8ab756b398cb4c4732864c264981e39a898e1ff4ea487b8f39f1bb6e77"
+    assert bytes(onetime_sk_base).hex() == "6aab401bd7f8de69269c1f2b0796659ae7a3287f641dfc32e32533049f901140"
 
     labeled_onetime_scalar = (
         int.from_bytes(bytes(onetime_sk_base), "big") + label_scalar
@@ -292,7 +292,7 @@ def test_vector_3_labeled_payment():
     labeled_onetime_sk = PrivateKey.from_bytes(
         labeled_onetime_scalar.to_bytes(32, "big")
     )
-    assert bytes(labeled_onetime_sk).hex() == "58fc619583ff32e8e6e5cbe8587f4e1a395a04d538b132e5787d634cb64852dc"
+    assert bytes(labeled_onetime_sk).hex() == "3fb7dcd37b03e0710efbcbd8d027b5664b5beec80eb0de2f13270718641cf5a4"
 
     # Key pair consistency: labeled one-time SK matches the one-time PK
     assert labeled_onetime_sk.get_g1() == onetime_pk
@@ -371,20 +371,20 @@ def test_vector_4_multi_input():
     assert bytes(ecdh_point).hex() == "b99921528f3e0b744040ad552d2209eae9092542f4968ab7a85a5c68098f09241a5d5112916f232fdd0edca5f0045080"
 
     shared_secret = compute_shared_secret_full(agg_sk, scan_pk, input_hash)
-    assert shared_secret.hex() == "e729dea8c4732747d0e5e930607c52ddfce01ff7c72eaec9ee7c84131e078494"
+    assert shared_secret.hex() == "b99921528f3e0b744040ad552d2209eae9092542f4968ab7a85a5c68098f09241a5d5112916f232fdd0edca5f0045080"
 
     tweak = derive_output_tweak(shared_secret, 0)
     assert 0 < tweak < GROUP_ORDER
-    assert hex(tweak) == "0x18fafd6001bef3fece078f469731b40a5f362994795f9ff6b9339aa235fee312"
+    assert hex(tweak) == "0x1ccf1be05d9dadff148a0519d1e7720b62224564e682d241949d4c9929ba1d9d"
 
     onetime_pk = derive_onetime_pk_full(spend_pk, tweak)
-    assert bytes(onetime_pk).hex() == "b71f484e6d90a657b215ad7bff6f96a8d9bff07e0133d74917cc6c3ef6fa273a706aa56e1fd6da19ed5466f16450ccb1"
+    assert bytes(onetime_pk).hex() == "9842e1375c9c3ba45645f8b14e5dced5486a92bad29bec2085d4ed015fcb2bc2ea4636ea2cb4ed3dd3c8d3b2885818c3"
 
     puzzle_hash = puzzle_hash_for_pk(onetime_pk)
-    assert puzzle_hash.hex() == "5d7fc7d7447c746cfb400e801a169fc7bfd1c13e03bc7866e6b743860a53ac6b"
+    assert puzzle_hash.hex() == "0ccc7588f5f840a69b93fa1dc0478e71c48c6be77e5ee9e2134e37b001e3f67e"
 
     address = puzzle_hash_to_address(puzzle_hash)
-    assert address == "txch1t4lu046y036xe76qp6qp595lc7larsf7qw78sehxkapcvzjn434s43wctu"
+    assert address == "txch1pnx8tz84lpq2dxunlgwuq3uww8zgc6l80e0wncsnfcmmqq0r7elqxelm47"
 
     # --- Scanner-Side Verification ---
     detected = scan_for_silent_payment(
@@ -395,7 +395,7 @@ def test_vector_4_multi_input():
 
     # --- Recipient Derives Spending Key ---
     onetime_sk = derive_onetime_sk_full(spend_sk, tweak)
-    assert bytes(onetime_sk).hex() == "6ccc3e13145fd561e438d1bb82954cebb63cfa9577ea15404987aa8e0f309399"
+    assert bytes(onetime_sk).hex() == "70a05c93703e8f622abb478ebd4b0aecb9291665e50d478b24f15c8502ebce24"
     assert onetime_sk.get_g1() == onetime_pk
 
     # --- create_silent_payment_outputs consistency ---
@@ -460,16 +460,16 @@ def test_vector_6_two_outputs_one_recipient():
 
     # input_hash, shared_secret and the k = 0 output are those of vector 1
     assert outputs[0]["shared_secret"] == outputs[1]["shared_secret"]
-    assert outputs[0]["shared_secret"].hex() == "d3ac1e8f651a73d2e20b43cb73fd6997de5504afbc04a2d4546a92d0020ba2c6"
-    assert outputs[0]["puzzle_hash"].hex() == "23adba149dd9000d65e0f8e21b6975364cbe89a63caf56533df4b7664c21fbf5"
+    assert outputs[0]["shared_secret"].hex() == "aa15516b2b572ebedcd3c048c07189485f8374449923389534125e99763845700d6d84d8edaf73b6516874d9a798de09"
+    assert outputs[0]["puzzle_hash"].hex() == "c634e0e39d1eac60ca7c7b04b8a91ab9f045c44f5bc5555d91f115d0861789db"
 
-    assert hex(outputs[1]["t_k"]) == "0x5b41459e4302fc14258a5ab9af5ac6b45946e83f5a2dadc031b3cb49e79fd899"
-    assert bytes(outputs[1]["onetime_pk"]).hex() == "97c5bddfec949ab9d30190a9ba4d64d12b47828ee2226e1556161c4082344fa9dd02849f93aa4cdb613e5522bbd08baf"
-    assert outputs[1]["puzzle_hash"].hex() == "0dcde144401307ca3caa58239572e6ab3d0a7f09b4f5d8993d652081c2151f84"
-    assert puzzle_hash_to_address(outputs[1]["puzzle_hash"]) == "txch1phx7z3zqzvru5092tq3e2uhx4v7s5lcfkn6a3xfav5sgrss4r7zqc2tmh6"
+    assert hex(outputs[1]["t_k"]) == "0x5c1d1badd8ff5c8e707040a7329c18049684d03a4b8d46bbd6a95f05a3f7318a"
+    assert bytes(outputs[1]["onetime_pk"]).hex() == "89355d03439d5ec22cd62004ee0332fa8c90ba4ff0fbf5b7a146caa1ba48fcdf9ad7952c7142418a64088ed01ea5d74a"
+    assert outputs[1]["puzzle_hash"].hex() == "cde51d0965f2da543fc7c13784321a65ec18c5deeecbf10a514d3c9d0b568039"
+    assert puzzle_hash_to_address(outputs[1]["puzzle_hash"]) == "txch1ehj36zt97td9g078cymcgvs6vhkp33w7am9lzzj3f57f6z6ksqus3q2vy4"
 
     onetime_sk = derive_onetime_sk_full(spend_sk, outputs[1]["t_k"])
-    assert bytes(onetime_sk).hex() == "3b24defe2c06602f0881c526911c87905c90153d58b9c70ac207db36c0d1891f"
+    assert bytes(onetime_sk).hex() == "3c00b50dc202c0a95367ab14145dd8e099cdfd384a19600666fd6ef27d28e210"
     assert onetime_sk.get_g1() == outputs[1]["onetime_pk"]
 
     # --- Verification ---
@@ -512,16 +512,16 @@ def test_vector_7_change_output():
     (output,) = derive_silent_payment_outputs(
         sender_syn_sk, [coin_id], [(scan_pk, change_spend_pk)]
     )
-    assert output["shared_secret"].hex() == "6b13c43195ded3d7e7366decb4c744e371b98a8cf757a9f9cbd784c644d079dc"
-    assert hex(output["t_k"]) == "0x146540ede99c556f61907c7d0ae1e365aa91f3c116709ef64135a4ccecec0322"
-    assert bytes(output["onetime_pk"]).hex() == "b51abe5a989379591b02288a376668ef4124f16b2a5629ba47bebcd4b2359af4c31428efa13f4bf4ac35ed0dd4805da0"
-    assert output["puzzle_hash"].hex() == "6e0d9f029ea7e8129bf4839d7e805dac5da5b9af5f51fe0374547ac24f8f5257"
-    assert puzzle_hash_to_address(output["puzzle_hash"]) == "txch1dcxe7q575l5p9xl5swwhaqza43w6twd0tagluqm523avynu02ftsujnl22"
+    assert output["shared_secret"].hex() == "a1277e003c3d5bd62ff8f558ed6ca0532e35f6795c1d5038f34cad0862834198294eb34451158a156dec83b61b6dd2fa"
+    assert hex(output["t_k"]) == "0x43c5f2c412be5ca15e606d8a1ef87dd8366f53ca2cc3034ec2c0920346cf0ec7"
+    assert bytes(output["onetime_pk"]).hex() == "a1ecf6e96fa1960e861835cfc388c18b287352402200fb6ef07b36fce682756c424b45ca989b2d521792a2fca3f7fa82"
+    assert output["puzzle_hash"].hex() == "fb0527fcccdc06adceebdb27e951fa12ae65c3f4e3a10e0408f8584bc9fc3973"
+    assert puzzle_hash_to_address(output["puzzle_hash"]) == "txch1lvzj0lxvmsr2mnhtmvn7j506z2hxtsl5uwssupqglpvyhj0u89esdae92r"
 
     # --- Verification ---
     # The unlabeled candidate at k = 0 is not the output...
     unlabeled_ph = puzzle_hash_for_pk(derive_onetime_pk_full(spend_pk, output["t_k"]))
-    assert unlabeled_ph.hex() == "980d14e591ef9db6d449eae11c7c43b3f753f07c79da105a06f27f75a2384dc1"
+    assert unlabeled_ph.hex() == "bf8d129e29c54adf49b6e898a12459b9545b324aa58f310ef9c61386b21830ce"
     assert unlabeled_ph != output["puzzle_hash"]
 
     # ...and the change label is checked even though no labels are registered.
@@ -534,7 +534,7 @@ def test_vector_7_change_output():
 
     # One-time SK = (b_spend + t_0 + label_scalar) mod r
     onetime_sk = derive_onetime_sk_full(spend_sk, detected[0]["spend_tweak"])
-    assert bytes(onetime_sk).hex() == "254f5ce70b4870c4a9b2811bb36b0e79910a88b839a1c6771ab2d222cb0fd42a"
+    assert bytes(onetime_sk).hex() == "54b00ebd346a77f6a6827228c781a8ec1ce7e8c14ff42acf9c3dbf5924f2dfcf"
     assert onetime_sk.get_g1() == output["onetime_pk"]
 
 

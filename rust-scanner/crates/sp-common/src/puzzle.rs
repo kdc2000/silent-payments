@@ -24,13 +24,13 @@ mod tests {
     fn test_puzzle_hash_tv1() {
         // One-time PK from test vector 1
         let pk_bytes: [u8; 48] = hex::decode(
-            "b671487c1d275842f529f7a73a63a32a9a1a49e1dbabcac4058cc48626b6db31f48dc49e769a6f8076a9111ff14e964d"
+            "a88fd29dd2165432a0f6376844519d8f0a81f0377fa8775c5e996d7d2140b10cbb2c92532da2eda54c5451126a7b2547"
         ).unwrap().try_into().unwrap();
         let pk = PublicKey::from_bytes(&pk_bytes).unwrap();
         let ph = puzzle_hash_for_pk(&pk);
         assert_eq!(
             hex::encode(ph),
-            "23adba149dd9000d65e0f8e21b6975364cbe89a63caf56533df4b7664c21fbf5"
+            "c634e0e39d1eac60ca7c7b04b8a91ab9f045c44f5bc5555d91f115d0861789db"
         );
     }
 }

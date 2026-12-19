@@ -38,7 +38,7 @@ const VECTORS_PATH: &str = concat!(
 );
 
 /// sha256 of the CHIP's vectors file, identical in all its copies.
-const VECTORS_SHA256: &str = "c4fc3a776dd1805c0e2ea5bef486d17c68e8742e067131968eb0794bc0f85fb8";
+const VECTORS_SHA256: &str = "99e489c61f995f2fcda262e3e4650cb240a3392e95e0ecd87b12d5220449a674";
 
 fn load_vectors_from(path: &Path) -> Value {
     let bytes = std::fs::read(path)

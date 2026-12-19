@@ -126,18 +126,18 @@ mod tests {
 
     // Vector 9 (vector_9_cat_payment, outputs[0]), copied from the JSON.
     const V9_ASSET: &str = "a031232e72df4aa270c253a530b9b0d782d46ac7b5dad63c2aa37690bbb37f6d";
-    const V9_PH: &str = "df83709ebd837a46717cfb59cc3c75de70606ffb5e3499c202339cf9a5a20dd4";
-    const V9_WRAPPED: &str = "cf9f1b5dbf2bd67fa0bb69a554e38c0f2d53877fe565f34f16a16df9f6fa18e5";
+    const V9_PH: &str = "ab0528847001a333abd1e8d5df9079df45691c45d11d7ddf6b404dc7ceaf95f0";
+    const V9_WRAPPED: &str = "0386bbd028ae2df0c71c8cc447eda233413181cd71fe9bf069bc1d46f137a065";
 
     // Vector 11 (vector_11_revocable_cat, outputs[0]), copied from the JSON.
     const V11_ASSET: &str = "c8bd63be5a809f7da4af2ff4c33be96ece3373aa596bec55c60c548c115ed011";
     const V11_HIDDEN: &str = "e5380d52cb3751ed5b07ceb5dc8eaf48335196e6e2847159c77354fad8372c3e";
-    const V11_PH: &str = "4d3fbd4e5db29059a9f9e94474510a2e96f9d4017845ab5cea58bed984aa04a1";
-    const V11_INNER: &str = "05a3f42711fed22fe7e2000571e6ad35a958a74a16bfb7c68e7829a5f9ef00ef";
-    const V11_WRAPPED: &str = "87b7f0ce1f5ed425c958cad384eb45754a7d02c7cbaa42b5f2d929f2a7d6eb4c";
+    const V11_PH: &str = "2cd352ed16100eace1dc6318a5f19914bad63dda3cfbfda8894d85eec3e09a83";
+    const V11_INNER: &str = "9b8794c20b779bf1804e20f82a52054a85b9dde4f45534f762b3731b2e350edc";
+    const V11_WRAPPED: &str = "714225004deb0ac2e88a4a95572d61deaa8b49677149d4127793668a0462cb24";
     /// wrap((V11 asset, none), V11 bare puzzle hash): the same hash as a plain CAT.
     const V11_PLAIN_CAT_WRAPPED: &str =
-        "5bc561afde1054b263ecb5934acad1c93ed684eaac55b978bf343732619be916";
+        "bb1022a2ff5bfa334b5b56cfbbab0c7e1d75ef4e8532a9f11ae30461a4d4004b";
 
     #[test]
     fn test_module_hashes_are_the_chips() {

@@ -764,9 +764,9 @@ def identity_key_sum() -> dict:
     puzzle_n = curry(MOD, bytes(negate_g1(key_a)))
     coin_n = Coin(named(v, "coin-n"), puzzle_n.get_tree_hash(), 1_000_000)
 
-    # With A_sum = O the shared secret would be SHA256(serialize(O)), the
+    # With A_sum = O the shared secret would be serialize(O), the
     # same for every recipient; this is the k = 0 output it would give.
-    shared_secret = hashlib.sha256(bytes(G1Element())).digest()
+    shared_secret = bytes(G1Element())
     predictable = puzzle_hash_for_pk(derive_onetime_pk_full(SPEND_PK, derive_output_tweak(shared_secret, 0)))
     (spend_a,) = spend_owned_coins([coin_a], {coin_a.coin_id: [
         [ASSERT_CONCURRENT_SPEND, bytes(coin_n.name())],
@@ -780,7 +780,7 @@ def identity_key_sum() -> dict:
         "the multi-input group's A_sum is the identity element. The group is skipped: it has no "
         "input_hash and no tweak point, and the block's tweak points are those of the two "
         "single-input groups. Coin A creates the output that the predictable shared secret "
-        "SHA256(serialize(O)) would give; it is not reported.",
+        "serialize(O) would give; it is not reported.",
         [spend_a, spend_n],
         not_detected=[(coin_of(spend_a, predictable, 1_000), "scanning a spend group whose key sum is the identity")],
     )

@@ -30,14 +30,15 @@ vectors are SHA256 of a name ("test-vector-N-coin", "-asset", "-hidden",
 "-nonce"); an asset ID is not the hash of a TAIL, so any implementation can
 reproduce it without CLVM.
 
-The entries of Vectors 1-8 have exactly the keys and the key order they had
-before the Extension to CATs, so that part of the file is byte-identical.
-New keys appear only on the new entries:
+The entries of Vectors 1-8 have the keys and key order they had before the
+Extension to CATs, except that `ecdh_point`, the serialized ECDH point that
+goes into the tagged hash "Chia_SP/SharedSecret", replaced `shared_secret`
+when the CHIP folded that hash in as BIP-352 does. New keys appear only on
+the new entries:
 
     inputs[].wrapper               the input coin's wrapper: null for XCH, else
                                    {"asset_id", "hidden_puzzle_hash"} (hex or null)
     a_sum_sk                       a_sum, the sum of the inputs' synthetic secret keys
-    outputs[].ecdh_point           S = ((input_hash * a_sum) mod r) * B_scan
     outputs[].wrapper              the asset W the output is paid in (as inputs[].wrapper)
     outputs[].amount               the amount of the output coin (an integer)
     outputs[].cat_inner_puzzle_hash  the cat_v2 layer's inner puzzle hash h' of
@@ -247,7 +248,7 @@ def _payment_values(name, description, sender_sks, coin_ids, recipients, *,
                 "label": m, "address_spend_pk": hx(address_spend_pk),
             },
             "k": out["k"],
-            "shared_secret": hx(out["shared_secret"]),
+            "ecdh_point": hx(out["shared_secret"]),
             "t_k": int_hex(out["t_k"]),
             "onetime_pk": hx(out["onetime_pk"]),
             "puzzle_hash": hx(out["puzzle_hash"]),
@@ -257,12 +258,11 @@ def _payment_values(name, description, sender_sks, coin_ids, recipients, *,
         if extended:
             wrapper = output_wrappers[n]
             puzzle_hash = bytes(out["puzzle_hash"])
-            # S = ((input_hash * a_sum) mod r) * B_scan, whose hash is the shared secret
+            # S = ((input_hash * a_sum) mod r) * B_scan, whose serialization is ecdh_point
             scalar = input_hash * int.from_bytes(bytes(a_sum), "big") % shared.GROUP_ORDER
             ecdh_point = shared.scalar_mult_g1(scalar, scan_sk.get_g1())
-            assert hashlib.sha256(bytes(ecdh_point)).digest() == bytes(out["shared_secret"])
+            assert bytes(ecdh_point) == bytes(out["shared_secret"])
             output.update({
-                "ecdh_point": hx(ecdh_point),
                 "wrapper": wrapper_json(wrapper),
                 "amount": amounts[n],
                 "cat_inner_puzzle_hash": None if wrapper is None else hx(wrapper.inner_puzzle_hash(puzzle_hash)),

@@ -381,7 +381,7 @@ fn group_outputs(
 /// Pre-compute the tweak point for a group: input_hash * A_sum.
 ///
 /// This is the value that light clients need to complete ECDH:
-///   shared_secret = SHA256(scan_sk * tweak_point)
+///   shared_secret = serialize(scan_sk * tweak_point)
 ///
 /// Returns None if A_sum is the identity point or input_hash is zero; such a
 /// group has no tweak point and is left out of the block's tweak list.

@@ -48,7 +48,7 @@ VECTORS_PATH = Path(__file__).resolve().parent.parent / "block_vectors.json"
 
 # sha256 of block_vectors.json, also pinned in .github/workflows/ci.yml and in
 # rust-scanner/crates/sp-client/tests/block_vectors.rs.
-BLOCK_VECTORS_SHA256 = "f151edf66bc9810f1ba9a77f94ee58af146e5eb27a360c6701b9a1c0ceed89a2"
+BLOCK_VECTORS_SHA256 = "048f2e469be26bb5a0598ba884db90d63740d8449fa137f026d805c2038d27a9"
 
 VECTORS_BYTES = VECTORS_PATH.read_bytes()
 _DIGEST = hashlib.sha256(VECTORS_BYTES).hexdigest()
