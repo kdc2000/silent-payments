@@ -268,7 +268,9 @@ label 1 registered. One small block per behaviour:
 | `condition_code_with_leading_zero` | A condition whose code is `0x0040` is not `ASSERT_CONCURRENT_SPEND` and adds no edge. |
 
 A block here is a list of coin spends and the coins they create. It carries
-no signature, and its coins exist on no chain. Every spend runs, except in
+no signature, and its coins exist on no chain. The file's top-level `height`
+(9,500,000) is the mainnet height whose consensus rules every block is
+evaluated under. Every spend runs, except in
 `revocable_cat_revealed_puzzle_mismatch` and `cat_inside_cat`: those two
 puzzles raise, so such a spend cannot be in a block, and the vectors test the
 recognizer alone (`expected.spends[].runs` is false).

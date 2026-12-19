@@ -39,8 +39,10 @@ holder puzzle is not the one the layer holds, and a CAT inside a CAT. Their
 puzzles raise, so consensus would not accept such a spend; they test the
 recognizer alone.
 
-The file. A JSON object with "description", "format" and "vectors". Each
-vector has, in this order:
+The file. A JSON object with "description", "format", "height" and "vectors".
+"height" is the mainnet height whose consensus rules every block of the file is
+evaluated under (CHIP-0057 takes a spend's conditions under the rules in force
+at the block's height). Each vector has, in this order:
 
     name, description
     recipient          scan_sk, scan_pk, spend_pk, labels (the registered
@@ -896,6 +898,12 @@ BUILDERS = [
 ]
 
 
+# The mainnet height whose consensus rules the blocks are evaluated under: a
+# height already farmed, after the soft forks at 8,655,000 and before any
+# height set for hard fork 2.
+HEIGHT = 9_500_000
+
+
 def build_vectors() -> dict:
     vectors = [builder() for builder in BUILDERS]
     assert len({v["name"] for v in vectors}) == len(vectors)
@@ -909,6 +917,7 @@ def build_vectors() -> dict:
             "reference implementation."
         ),
         "format": 1,
+        "height": HEIGHT,
         "vectors": vectors,
     }
 

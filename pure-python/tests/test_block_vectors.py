@@ -48,7 +48,7 @@ VECTORS_PATH = Path(__file__).resolve().parent.parent / "block_vectors.json"
 
 # sha256 of block_vectors.json, also pinned in .github/workflows/ci.yml and in
 # rust-scanner/crates/sp-client/tests/block_vectors.rs.
-BLOCK_VECTORS_SHA256 = "048f2e469be26bb5a0598ba884db90d63740d8449fa137f026d805c2038d27a9"
+BLOCK_VECTORS_SHA256 = "1fd4a144d439fbfb9da3003bf8d93d1e1f30ca62e43b08902f73be5922fcca40"
 
 VECTORS_BYTES = VECTORS_PATH.read_bytes()
 _DIGEST = hashlib.sha256(VECTORS_BYTES).hexdigest()
@@ -153,8 +153,9 @@ def without_group(detection: dict) -> dict:
 # --- The file ---
 
 def test_file_shape():
-    assert list(FILE) == ["description", "format", "vectors"]
+    assert list(FILE) == ["description", "format", "height", "vectors"]
     assert FILE["format"] == 1
+    assert FILE["height"] == gen_block_vectors.HEIGHT == 9_500_000
     assert NAMES == EXPECTED_NAMES
     for vector in VECTORS:
         assert list(vector) == VECTOR_KEYS
