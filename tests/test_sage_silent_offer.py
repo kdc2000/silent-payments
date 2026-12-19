@@ -628,6 +628,76 @@ def test_preflight_names_a_failing_check_for_malformed_conditions(tamper):
     assert not all(c["ok"] for c in checks)
 
 
+NAMES_MAKER_KEY, SIGNATURE_VERIFIES = MAKER_BINDING_CHECKS[2], MAKER_BINDING_CHECKS[3]
+NOT_OVER_BARE_MESSAGES = "the same signature does not verify over the bare messages"
+
+
+def _signed(text: str, secret_key, augmented: bool = True) -> str:
+    """The offer with its aggregated signature replaced by ``secret_key``'s over
+    every AGG_SIG_ME message of the file: the consensus message (message ||
+    coin_id || testnet11 genesis), or the bare message with ``augmented=False``."""
+    signatures = []
+    for spend in sdk_adapter.inspect_offer(text)["coin_spends"]:
+        for condition in spend["conditions"] or []:
+            if condition["opcode"] == 50:
+                message = bytes.fromhex(condition["args"][1])
+                if augmented:
+                    message += bytes.fromhex(spend["id"]) + shared.TESTNET11_GENESIS
+                signatures.append(secret_key.sign(message))
+    assert signatures
+    return sdk.encode_offer(sdk.SpendBundle(sdk.decode_offer(text).coin_spends, sdk.Signature.aggregate(signatures)))
+
+
+def _failing(text: str) -> list:
+    checks = sdk_adapter.check_maker_offer(text, RECIPIENT, _maker_coin(), ASSET, OFFERED, REQUESTED)
+    return [c["name"] for c in checks if not c["ok"]]
+
+
+def _maker_conditions_and(extra):
+    """For _with_maker_conditions: the maker spend's own conditions, after the
+    conditions ``extra(clvm)`` returns."""
+    maker_id = bytes(_maker_coin_id())
+    (spend,) = [cs for cs in sdk.decode_offer(_built()["offer"]).coin_spends if bytes(cs.coin.coin_id()) == maker_id]
+
+    def conditions(clvm):
+        _key, delegated_puzzle, _solution = clvm.deserialize(bytes(spend.solution)).to_list()
+        assert delegated_puzzle.first().to_int() == 1      # (q . conditions)
+        return extra(clvm) + delegated_puzzle.rest().to_list()
+
+    return conditions
+
+
+def test_preflight_refuses_an_agg_sig_me_that_names_another_key():
+    """An AGG_SIG_ME naming a key that is not the maker's fails its own check,
+    and no other: the maker signs every message of the file, and the signature
+    is verified under the maker's key, never under the key the file names."""
+    _maker_pk, _maker_sk, maker_synthetic_sk = sdk_adapter.wallet_keys(RECIPIENT, 0)
+    other_pk = sdk_adapter.wallet_keys(SENDER, 0)[0].derive_synthetic()
+    built = _built()["offer"]
+    assert _failing(_signed(built, maker_synthetic_sk)) == []      # _signed signs as the adapter does
+
+    text = _with_maker_conditions(built, _maker_coin(), _maker_conditions_and(
+        lambda c: [c.list([c.int(50), c.atom(bytes(other_pk.to_bytes())), c.atom(b"message")])]
+    ))
+    assert _failing(_signed(text, maker_synthetic_sk)) == [NAMES_MAKER_KEY]
+
+
+def test_preflight_refuses_a_signature_by_another_key():
+    """The spends as built, signed by another wallet's key over the consensus
+    messages: the signature check fails, and no other."""
+    other_synthetic_sk = sdk_adapter.wallet_keys(SENDER, 0)[2]
+    assert _failing(_signed(_built()["offer"], other_synthetic_sk)) == [SIGNATURE_VERIFIES]
+
+
+def test_preflight_refuses_a_signature_over_the_bare_messages():
+    """The maker's signature over the bare AGG_SIG_ME messages, which a node
+    drops: it does not verify over the consensus messages, and the check that
+    it must not verify over the bare ones fails too."""
+    maker_synthetic_sk = sdk_adapter.wallet_keys(RECIPIENT, 0)[2]
+    text = _signed(_built()["offer"], maker_synthetic_sk, augmented=False)
+    assert _failing(text) == [SIGNATURE_VERIFIES, NOT_OVER_BARE_MESSAGES]
+
+
 def test_preflight_script_records_a_malformed_offer(tmp_path):
     """preflight on an offer whose maker spend has an invalid AGG_SIG_ME public key
     records the failing check in run.json and exits 1, without a traceback."""

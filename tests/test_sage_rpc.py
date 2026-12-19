@@ -198,20 +198,7 @@ class TestSageAddressIntegration:
 
 
 class TestSendPaymentSpendBundle:
-    """Verify the spend bundle flow uses the same coin for input_hash and spending."""
-
-    @pytest.mark.skip(
-        reason="crypto derivation + spend-bundle construction now run through the "
-        "SDK send/spend path; the same-coin-for-input_hash invariant is exercised "
-        "there, with no standalone analogue here"
-    )
-    def test_spend_bundle_coin_matches_input_hash_coin(self):
-        """The coin_id used for input_hash derivation equals the coin spent in the bundle.
-
-        The silent-payment send (ECDH shared secret, output tweak, one-time pk,
-        CoinSpend + augmented AGG_SIG_ME signing) is handled by the SDK send/spend
-        path, which enforces the same-coin-for-input_hash invariant.
-        """
+    """The conditions of a send that leaves change."""
 
     def test_spend_bundle_has_change_output(self):
         """When payment amount < coin value, change condition is included."""

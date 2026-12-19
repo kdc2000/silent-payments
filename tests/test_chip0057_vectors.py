@@ -368,6 +368,61 @@ def test_payment_vector_scan_and_spend_tweaks(payment):
 # payments in CATs and through settlement coins — recipient side, through the adapter
 # --------------------------------------------------------------------------
 
+def _bare_t_k(point: bytes, k: int) -> int:
+    """t_k = int(tagged_hash("Chia_SP/SharedSecret", serialize(S) || ser32(k))) mod r,
+    written out with hashlib alone."""
+    tag = hashlib.sha256(b"Chia_SP/SharedSecret").digest()
+    return int.from_bytes(hashlib.sha256(tag + tag + point + k.to_bytes(4, "big")).digest(), "big") % GROUP_ORDER
+
+
+def _times(scalar: int, point):
+    """scalar * point on G1 by double-and-add over chia_rs point addition."""
+    from chia_rs import G1Element
+
+    result, addend = G1Element(), point
+    while scalar:
+        if scalar & 1:
+            result = result + addend
+        addend = addend + addend
+        scalar >>= 1
+    return result
+
+
+@pytest.mark.parametrize("payment", PAYMENTS, ids=[p["name"] for p in PAYMENTS])
+def test_scan_tweak_is_the_tagged_hash_of_the_ecdh_point(payment):
+    """The tweak the SDK scan reports is (t_k + label_scalar) mod r with t_k the
+    tagged hash of the 48-byte ECDH point S = b_scan * T and ser32(k). S and t_k
+    are computed here without the SDK (chia_rs point addition, hashlib), so the
+    SDK's derivation is checked against the CHIP's formula and not only against
+    the file. Hashing S first gives another tweak."""
+    from chia_rs import G1Element
+
+    tweak_data = _tweak_data(payment)
+    tweak_point = G1Element.from_bytes(_h(payment["tweak_point"]))
+    checked = 0
+    for index, output in enumerate(payment["outputs"]):
+        recipient = output["recipient"]
+        scan_sk, label = _sk(recipient["scan_sk"]), recipient["label"]
+        point = bytes(_times(_int(recipient["scan_sk"]), tweak_point))
+        assert point.hex() == output["ecdh_point"]
+
+        label_scalar = 0
+        if label is not None:
+            scalar, _label_pk = sdk_adapter.generate_label(scan_sk, label)
+            label_scalar = _int(scalar.to_bytes().hex())
+        labels = sdk_adapter.label_registry(scan_sk, [label] if label else [])
+        detections = sdk_adapter.scan_from_tweaks(
+            scan_sk, _pk(recipient["spend_pk"]), tweak_data, labels, shared.K_MAX
+        )
+        coin_id = bytes(_output_coin(payment, index).coin_id())
+        (detection,) = [d for d in detections if bytes(d.coin_id) == coin_id]
+        tweak = _int(detection.tweak.to_bytes().hex())
+        assert tweak == (_bare_t_k(point, output["k"]) + label_scalar) % GROUP_ORDER
+        assert tweak != (_bare_t_k(hashlib.sha256(point).digest(), output["k"]) + label_scalar) % GROUP_ORDER
+        checked += 1
+    assert checked == len(payment["outputs"]) > 0
+
+
 def _any_payment(name: str) -> dict:
     """A payment entry by name, from ``payments`` or ``settlement_payments``."""
     for entry in VECTORS["payments"] + VECTORS["settlement_payments"]:

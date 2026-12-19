@@ -54,6 +54,24 @@ const VECTORS_PATH: &str = concat!(
     "/../../../tests/data/chip-0057-test_vectors.json"
 );
 
+/// t_k = int(tagged_hash("Chia_SP/SharedSecret", serialize(S) || ser32(k))) mod r
+/// as lowercase hex, written out with sha2 and num-bigint alone: no function
+/// of the crates is called.
+fn bare_t_k(point: &[u8], k: u32) -> String {
+    let r = num_bigint::BigUint::parse_bytes(
+        b"73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001",
+        16,
+    )
+    .expect("r");
+    let tag = Sha256::digest(b"Chia_SP/SharedSecret");
+    let mut hasher = Sha256::new();
+    hasher.update(tag);
+    hasher.update(tag);
+    hasher.update(point);
+    hasher.update(k.to_be_bytes());
+    format!("{:064x}", num_bigint::BigUint::from_bytes_be(&hasher.finalize()) % r)
+}
+
 /// sha256 of the CHIP's vectors file, identical in all its copies.
 const VECTORS_SHA256: &str = "99e489c61f995f2fcda262e3e4650cb240a3392e95e0ecd87b12d5220449a674";
 
@@ -342,6 +360,14 @@ fn check_payment(entry: &Value) -> usize {
 
         let t_k = derive_output_tweak(&shared_secret, k);
         assert_eq!(hex::encode(t_k.as_bytes()), s(&out["t_k"]), "{name} output {n}: t_k");
+        // The same value with no function of the crates: the point goes into
+        // the tagged hash as it is, and hashing it first gives another value
+        assert_eq!(bare_t_k(&shared_secret, k), s(&out["t_k"]), "{name} output {n}: t_k, written out");
+        assert_ne!(
+            bare_t_k(&Sha256::digest(shared_secret), k),
+            s(&out["t_k"]),
+            "{name} output {n}: t_k is not the hash of SHA256(serialize(S))"
+        );
 
         let onetime_pk = derive_onetime_pk(&pk(&r["address_spend_pk"]), &t_k);
         assert_eq!(hex::encode(onetime_pk.to_bytes()), s(&out["onetime_pk"]), "{name} output {n}: onetime_pk");

@@ -234,6 +234,38 @@ def test_payment_sender(payment):
         assert got["puzzle_hash"].hex() == out["puzzle_hash"]
 
 
+# The order r of BLS12-381's G1, written out here and not imported.
+BLS12_381_R = 0x73EDA753299D7D483339D80809A1D80553BDA402FFFE5BFEFFFFFFFF00000001
+
+
+def bare_t_k(point: bytes, k: int) -> int:
+    """t_k = int(tagged_hash("Chia_SP/SharedSecret", serialize(S) || ser32(k))) mod r,
+    written out with hashlib alone: no function of this implementation is called."""
+    tag = hashlib.sha256(b"Chia_SP/SharedSecret").digest()
+    return int.from_bytes(hashlib.sha256(tag + tag + point + k.to_bytes(4, "big")).digest(), "big") % BLS12_381_R
+
+
+@pytest.mark.parametrize("payment", ALL_PAYMENTS, ids=lambda p: p["name"])
+def test_t_k_is_the_tagged_hash_of_the_point_itself(payment):
+    """Every t_k of the file is the tagged hash of the 48-byte ECDH point and
+    ser32(k), computed here with hashlib alone, and derive_output_tweak gives
+    the same. The point goes into the tagged hash as it is: hashing it first
+    (SHA256(serialize(S)) in place of serialize(S)) gives another value, and
+    so does a little-endian k other than 0."""
+    assert GROUP_ORDER == BLS12_381_R
+    assert payment["outputs"]
+    for out in payment["outputs"]:
+        point, k = bytes.fromhex(out["ecdh_point"]), out["k"]
+        assert len(point) == 48
+        assert f"{bare_t_k(point, k):064x}" == out["t_k"]
+        assert derive_output_tweak(point, k) == bare_t_k(point, k)
+        assert f"{bare_t_k(hashlib.sha256(point).digest(), k):064x}" != out["t_k"]
+        if k:  # ser32(0) reads the same in both byte orders
+            tag = hashlib.sha256(b"Chia_SP/SharedSecret").digest()
+            little_endian = hashlib.sha256(tag + tag + point + k.to_bytes(4, "little")).digest()
+            assert int.from_bytes(little_endian, "big") % BLS12_381_R != int(out["t_k"], 16)
+
+
 @pytest.mark.parametrize("from_tweak_point", [False, True], ids=["from_keys", "from_tweak_point"])
 @pytest.mark.parametrize("payment", ALL_PAYMENTS, ids=lambda p: p["name"])
 def test_payment_recipient(payment, from_tweak_point):
