@@ -105,6 +105,12 @@ For each block the service publishes (`crates/sp-service/src/grouping.rs`):
 A tweak index written before wrapper lists existed is refused, never served
 with empty lists.
 
+The service also answers `get_puzzle_reveal` (a coin ID and the height of the
+block that spends it) with that coin and its puzzle reveal, which it reads
+from the Chia full node database by running the block's generator. The client
+uses it for the lineage check below. A service started without a Chia
+database answers with an error.
+
 ## The client
 
 - **Scan key and spend public key only.** Syncing needs the scan secret key
@@ -128,6 +134,22 @@ with empty lists.
   recorded; `k` advances while any candidate matches. The detection keeps the
   bare one-time puzzle hash (what the key derivation checks) beside the coin's
   own puzzle hash and its asset.
+
+- **A CAT coin is stored only with CAT lineage** (CHIP-0057 "Accepting a CAT
+  Output"). A coin whose puzzle hash is `wrap(W, h)` can be created by any
+  spend, so a match under a wrapper is not yet a payment. The tweak points
+  carry no parent information, so before storing such a coin the client asks
+  the service for the puzzle reveal of the coin's parent (`get_puzzle_reveal`)
+  and checks the answer itself: the detected coin's ID is the ID of (parent,
+  puzzle hash, amount), the served coin has the parent's ID, the served
+  puzzle reveal hashes to that coin's puzzle hash, and the reveal is exactly
+  `cat_v2` with the wrapper's asset ID. A coin that fails the last check is a
+  counterfeit: it is logged and not stored, and the scan has already gone on
+  to `k + 1` as for any match. A reveal that fails one of the other checks,
+  or no reveal at all, stops the sync like a malformed block: nothing of the
+  CAT coin is stored and no progress is recorded past the block. XCH
+  detections need no such check. CAT coins stored by an earlier version of
+  this client were not checked: delete that database and rescan.
 
 - **The coin store keeps a tweak, not a secret key.** For each detected coin
   the database holds the output index `k`, the label, the combined tweak
@@ -205,12 +227,28 @@ Both take `--db <path to blockchain_v2_mainnet.sqlite> --start <height>
   which detected coins have been spent, the client sends the coin IDs of its
   unspent coins to the service (`CheckCoinStatus`). A service that receives
   them knows those coins belong to one wallet.
+- **The lineage check names the client's CAT coins to the service.** For
+  each coin detected under a wrapper the client asks for the puzzle reveal of
+  that coin's parent, in the block it has just been sent. A service that
+  receives the request knows the wallet matched an output of that parent,
+  and, as with `CheckCoinStatus`, a service that fabricates a block for a
+  guessed address sees the guess confirmed by the request
+  (`docs/threat-model.md`). XCH detections cause no request. A service could
+  avoid the request by serving, with every output, its parent's coin and
+  inner puzzle hash, which is enough to check the lineage; this service does
+  not.
+- **A client stalls at a CAT detection the service cannot answer for.** A
+  service without a Chia database, or one built before `get_puzzle_reveal`,
+  answers with an error; the client then records no progress past that block
+  and retries. Each request makes the service run one block generator, and
+  the service does not limit how often a client may ask.
 - The client detects and records CAT coins; spending them (building the CAT
   spend around the one-time key) is left to a wallet.
 - **The service has no TLS and no authentication.** It listens on the
   loopback address unless `--bind` names another one. Anyone who can reach it
   can read the index and send it coin IDs to look up, and a client that
-  reaches it over a network sends its `CheckCoinStatus` coin IDs in the clear.
+  reaches it over a network sends its `CheckCoinStatus` and
+  `get_puzzle_reveal` coin IDs in the clear.
 - This is sample code for testnet use, not a production wallet.
 
 ## Build, test and run
@@ -258,10 +296,17 @@ cargo run --bin sp-client -- --list-coins --db-path coins.db
   `eligible_spend` and the wrapper of every spend, the block's wrapper list,
   the coins created, the spend groups with their key sums, input hashes and
   tweak points, and the detections of the client's `scan_block` with and
-  without the wrapper list;
+  without the wrapper list, and which detections have no CAT lineage
+  (`not_accepted`);
 - the WebSocket API tests in `crates/sp-service/tests/ws_integration.rs`
-  (including the wrapper list in `block_data`) and the client-against-service
-  sync tests in `crates/sp-client/tests/sync.rs`.
+  (including the wrapper list in `block_data`, and `get_puzzle_reveal` read
+  from a local Chia full node database when there is one) and the
+  client-against-service sync tests in `crates/sp-client/tests/sync.rs`. The
+  CAT sync tests run against a scripted server that serves puzzle reveals:
+  the `counterfeit_cat_output` block of the block vector file (the CAT
+  payment and the XCH output at `k = 1` are stored, the counterfeit is not),
+  a parent of another asset, a server without reveals, a false reveal, and an
+  output named under a parent that is not its own.
 
 The tests in `crates/sp-service/tests/integration.rs` use a local Chia full
 node:

@@ -7,6 +7,7 @@ edition = "2021"
 sp-common = { path = "../sp-common" }
 sp-service = { path = "../sp-service" }
 chia-bls = "0.41"
+chia-protocol = "0.41"
 tokio-tungstenite = "0.29"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 rusqlite = { version = "0.39", features = ["bundled"] }
@@ -26,4 +27,8 @@ path = "src/bin/sp_client.rs"
 
 [dev-dependencies]
 tempfile = "3"
-chia-protocol = "0.41"
+chia-puzzle-types = "0.41"
+chia-puzzles = "0.20"
+clvmr = "0.17"
+clvm-utils = "0.41"
+clvm-traits = "0.41"

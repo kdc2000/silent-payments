@@ -330,6 +330,14 @@ What the client gives away by asking:
   them knows those coins belong to one wallet (`rust-scanner/README.md`,
   Limitations). Combined with the test above, that is the observable
   reaction.
+- **Checking CAT lineage.** A coin matched under a wrapper is a payment only
+  if its parent is a CAT spend of the same asset ("Accepting a CAT Output"),
+  and the tweak points say nothing about parents. The Rust client asks the
+  service for the puzzle reveal of the parent of each such coin
+  (`get_puzzle_reveal`) and checks the answer itself. The request tells the
+  service that the wallet matched an output of that parent, at once and for
+  CAT detections only; it is a second observable reaction to a fabricated
+  block.
 - **Asking for some blocks only.** A client that skips blocks, by filter or
   by a request for blocks with unspent outputs, shows which blocks interest
   it. The Rust client asks for every block for this reason.

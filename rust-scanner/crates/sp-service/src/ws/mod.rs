@@ -11,6 +11,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast;
 
 use crate::block_reader::ChiaBlockReader;
+use crate::generator::extract_coin_spends;
 use crate::config::ServiceConfig;
 use crate::tweak_index::{BlockTweakData, TweakIndex};
 use messages::{ClientMessage, CoinStatusEntry, ServerMessage};
@@ -153,6 +154,32 @@ async fn send_messages(
 ///
 /// Returns `(Vec<ServerMessage>, bool)` where the bool indicates if the client
 /// just subscribed to live block updates.
+/// The answer to `get_puzzle_reveal`: the puzzle reveal of the coin
+/// `coin_id_hex`, read from the block at `height` in the Chia DB by running
+/// the block's generator, or why it cannot be given.
+///
+/// Each request runs one block generator. The service has no rate limit; it
+/// listens on the loopback address by default.
+fn puzzle_reveal(state: &AppState, coin_id_hex: &str, height: u32) -> Result<ServerMessage, String> {
+    let coin_id: [u8; 32] = hex::decode(coin_id_hex)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or("coin_id is not 32 bytes of hex")?;
+    let chia_lock = state
+        .chia_db
+        .as_ref()
+        .ok_or("not available (the service has no Chia DB)")?;
+    let reader = chia_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (_header_hash, block) = reader
+        .read_block(height)
+        .map_err(|e| format!("db error: {e}"))?
+        .ok_or("no block at that height")?;
+    let coin_spends =
+        extract_coin_spends(&reader, &block).map_err(|e| format!("the block's generator: {e}"))?;
+    ServerMessage::puzzle_reveal_of(&coin_spends, &coin_id, height)
+        .ok_or_else(|| "the block does not spend that coin".to_string())
+}
+
 fn handle_client_message(state: &AppState, text: &str) -> (Vec<ServerMessage>, bool) {
     let client_msg = match serde_json::from_str::<ClientMessage>(text) {
         Ok(msg) => msg,
@@ -438,6 +465,20 @@ fn handle_client_message(state: &AppState, text: &str) -> (Vec<ServerMessage>, b
                         ),
                     }
                 }
+            }
+        }
+
+        ClientMessage::GetPuzzleReveal { coin_id, height } => {
+            match puzzle_reveal(state, &coin_id, height) {
+                Ok(msg) => (vec![msg], false),
+                Err(reason) => (
+                    vec![ServerMessage::Error {
+                        message: format!(
+                            "puzzle reveal of coin {coin_id} at height {height}: {reason}"
+                        ),
+                    }],
+                    false,
+                ),
             }
         }
 

@@ -11,13 +11,21 @@
 //! block can be ruled out in advance: the client fetches the tweak points and
 //! outputs of every block in range and scans all of them. It does not use the
 //! server's compact filters or its UTXO-aware range request.
+//!
+//! A coin detected under a wrapper (a CAT output) is stored only after its
+//! lineage is checked (CHIP-0057 "Accepting a CAT Output"): the client asks
+//! the server for the puzzle reveal of the coin's parent, checks that the
+//! reveal is that coin's puzzle, and stores the coin only if the parent is a
+//! `cat_v2` spend of the wrapper's asset (see [`accept_cat_outputs`]).
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chia_bls::{PublicKey, SecretKey};
+use chia_protocol::{Coin, CoinSpend, Program};
 use futures_util::sink::SinkExt;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::StreamExt;
@@ -26,6 +34,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use serde::Deserialize;
 use sp_common::{generate_label, sort_wrappers, WorkBudget, Wrapper};
+use sp_service::layers::{cat_lineage_holds, is_spend_of};
 use sp_service::ws::messages::{ClientMessage, CoinStatusEntry, OutputInfo, WrapperInfo};
 
 use crate::coin_store::CoinStore;
@@ -224,6 +233,69 @@ enum ServerReply {
     BlockFilter {},
     #[serde(rename = "coin_status")]
     CoinStatus { statuses: Vec<CoinStatusEntry> },
+    #[serde(rename = "puzzle_reveal")]
+    PuzzleReveal(ServedReveal),
+}
+
+/// A `puzzle_reveal` message: a spent coin and its puzzle reveal, in hex, as
+/// the server gives them. Nothing in it is trusted before
+/// [`ServedReveal::parent_spend`] has checked it.
+#[derive(Debug, Deserialize)]
+struct ServedReveal {
+    coin_id: String,
+    height: u32,
+    parent_coin_info: String,
+    puzzle_hash: String,
+    amount: u64,
+    puzzle_reveal: String,
+}
+
+/// The longest puzzle reveal, in bytes, the client reads. A block's generator
+/// costs 12,000 per byte against a block cost limit of 11,000,000,000, so no
+/// spend in a valid block has a puzzle reveal of 1,000,000 bytes.
+const MAX_PUZZLE_REVEAL_BYTES: usize = 1_000_000;
+
+impl ServedReveal {
+    /// The spend of the coin `parent_coin_id` in the block at `height`, with
+    /// an empty solution, if this message is the answer asked for and it
+    /// checks out: it names that coin and height, the coin it gives has that
+    /// ID, and the puzzle reveal hashes to the coin's puzzle hash
+    /// ([`is_spend_of`]). Anything else is a server this client cannot use.
+    fn parent_spend(&self, parent_coin_id: &[u8; 32], height: u32) -> Result<CoinSpend, RefusedBlock> {
+        let refuse = |why: &str| {
+            RefusedBlock(format!(
+                "the server's puzzle reveal for coin {} at height {height} {why}; the CAT coins \
+                 created by that coin cannot be checked, so none is stored and no progress is \
+                 recorded",
+                hex::encode(parent_coin_id)
+            ))
+        };
+        fn hex32(s: &str) -> Option<[u8; 32]> {
+            hex::decode(s).ok()?.try_into().ok()
+        }
+        if hex32(&self.coin_id) != Some(*parent_coin_id) || self.height != height {
+            return Err(refuse("answers another request"));
+        }
+        if self.puzzle_reveal.len() > 2 * MAX_PUZZLE_REVEAL_BYTES {
+            return Err(refuse("is longer than any puzzle reveal of a valid block"));
+        }
+        let (Some(parent_coin_info), Some(puzzle_hash), Ok(puzzle_reveal)) = (
+            hex32(&self.parent_coin_info),
+            hex32(&self.puzzle_hash),
+            hex::decode(&self.puzzle_reveal),
+        ) else {
+            return Err(refuse("is not well-formed"));
+        };
+        let spend = CoinSpend::new(
+            Coin::new(parent_coin_info.into(), puzzle_hash.into(), self.amount),
+            Program::from(puzzle_reveal),
+            Program::from(vec![0x80]),
+        );
+        if !is_spend_of(&spend, parent_coin_id) {
+            return Err(refuse("is not the puzzle of that coin"));
+        }
+        Ok(spend)
+    }
 }
 
 /// One block as the server sent it: the tweak points, outputs and wrapper
@@ -510,6 +582,10 @@ fn scan_served_block(
 /// knows that no lower height is still outstanding.
 ///
 /// Returns the number of detected coins.
+///
+/// A test helper for the scan: it stores a coin detected under a wrapper
+/// without the lineage check. A sync session never does; it goes through
+/// [`ScanContext::process_block`] and [`accept_cat_outputs`].
 #[cfg(test)]
 fn process_block(
     block: &BlockRecord,
@@ -599,15 +675,21 @@ struct ScanContext<'a> {
 }
 
 impl ScanContext<'_> {
-    /// Scan `block` ([`scan_served_block`]) and store any detected coins
-    /// ([`store_detections`]).
+    /// Scan `block` ([`scan_served_block`]) and store the detected XCH coins
+    /// ([`store_detections`]). The coins detected under a wrapper are not
+    /// stored: they are appended to `unchecked` with the block's height, for
+    /// [`accept_cat_outputs`].
     ///
     /// The scan runs on tokio's blocking thread pool, not on the async
     /// runtime: within the scan-work budget (`max_scan_work`) a block can
     /// still take minutes to scan, and that must not hold a runtime worker
     /// thread.
     /// Only the storing, which is short, runs here.
-    async fn process_block(&self, block: BlockRecord) -> Result<u32, Box<dyn std::error::Error>> {
+    async fn process_block(
+        &self,
+        block: BlockRecord,
+        unchecked: &mut Vec<(u32, DetectedCoin)>,
+    ) -> Result<u32, Box<dyn std::error::Error>> {
         let height = block.height;
         let scan_sk = self.scan_sk.clone();
         let spend_pk = self.spend_pk;
@@ -617,8 +699,130 @@ impl ScanContext<'_> {
             scan_served_block(&block, &scan_sk, &spend_pk, Some(&labels), max_scan_work)
         })
         .await??;
-        store_detections(self.store, height, &detected)
+        let (cat, xch): (Vec<DetectedCoin>, Vec<DetectedCoin>) =
+            detected.into_iter().partition(|coin| coin.wrapper.is_some());
+        unchecked.extend(cat.into_iter().map(|coin| (height, coin)));
+        store_detections(self.store, height, &xch)
     }
+}
+
+/// Whether the ID the server gave for a detected coin is the ID of the coin
+/// with that parent, puzzle hash and amount. The lineage check is made on the
+/// parent the server names, so the name has to be the coin's own.
+fn coin_id_is_consistent(coin: &DetectedCoin) -> bool {
+    let id = Coin::new(coin.parent_coin_id.into(), coin.coin_puzzle_hash.into(), coin.amount).coin_id();
+    <[u8; 32]>::from(id) == coin.coin_id
+}
+
+/// Ask the server for the puzzle reveal of `parent_coin_id`, spent in the
+/// block at `height`, and wait for the answer.
+///
+/// Called only when no answer to an earlier range request is outstanding, so
+/// what arrives before the answer is a live push (queued in `pending`) or a
+/// coin status. A server error fails the sync: the server cannot give the
+/// reveal (it has no Chia DB, or it was built before `get_puzzle_reveal`), or
+/// it reports dropped pushes; the caller reconnects and scans the block again.
+/// An answer that does not check out refuses the block
+/// ([`ServedReveal::parent_spend`]).
+async fn request_parent_spend(
+    sink: &mut WsSink,
+    stream: &mut WsStream,
+    store: &CoinStore,
+    height: u32,
+    parent_coin_id: &[u8; 32],
+    pending: &mut VecDeque<BlockRecord>,
+) -> Result<CoinSpend, Box<dyn std::error::Error>> {
+    send_client_message(
+        sink,
+        &ClientMessage::GetPuzzleReveal {
+            coin_id: hex::encode(parent_coin_id),
+            height,
+        },
+    )
+    .await?;
+    loop {
+        match read_server_message(stream).await? {
+            ServerReply::PuzzleReveal(served) => {
+                return Ok(served.parent_spend(parent_coin_id, height)?);
+            }
+            ServerReply::BlockData {
+                height,
+                tweaks,
+                outputs,
+                wrappers,
+            } => pending.push_back(BlockRecord::from_served(height, tweaks, outputs, wrappers)?),
+            ServerReply::CoinStatus { statuses } => apply_coin_statuses(store, &statuses)?,
+            ServerReply::Error { message } => {
+                return Err(format!(
+                    "server error while waiting for the puzzle reveal of coin {} at height \
+                     {height}: {message}; the CAT coins created by that coin cannot be checked, \
+                     so none is stored and no progress is recorded",
+                    hex::encode(parent_coin_id)
+                )
+                .into());
+            }
+            ServerReply::ChainInfo { .. } | ServerReply::BlockFilter { .. } => {}
+        }
+    }
+}
+
+/// Check the lineage of every coin detected under a wrapper and store the
+/// ones that have it (CHIP-0057 "Accepting a CAT Output").
+///
+/// `unchecked` holds the coins [`ScanContext::process_block`] found under a
+/// wrapper, each with its block's height. A coin's parent is spent in the
+/// block that creates the coin, so its puzzle reveal is asked for at that
+/// height ([`request_parent_spend`]), once per parent. A coin is stored only
+/// if the parent's puzzle reveal is exactly `cat_v2` of the wrapper's asset
+/// ([`cat_lineage_holds`]). A coin that fails is logged and not stored: it
+/// was a match at its index k (the scan went on to k + 1), and is not a
+/// payment.
+///
+/// The caller records progress for the coins' blocks only after this
+/// returns, so a session that ends before the answers arrive scans those
+/// blocks again.
+async fn accept_cat_outputs(
+    sink: &mut WsSink,
+    stream: &mut WsStream,
+    ctx: &ScanContext<'_>,
+    unchecked: Vec<(u32, DetectedCoin)>,
+    pending: &mut VecDeque<BlockRecord>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut parents: HashMap<(u32, [u8; 32]), CoinSpend> = HashMap::new();
+    for (height, coin) in unchecked {
+        let Some(wrapper) = coin.wrapper else {
+            store_detections(ctx.store, height, &[coin])?;
+            continue;
+        };
+        if !coin_id_is_consistent(&coin) {
+            return Err(Box::new(RefusedBlock(format!(
+                "block {height}: the server's output {} is not the coin of its parent, puzzle \
+                 hash and amount, so its CAT lineage cannot be checked; nothing of it is stored \
+                 and no progress is recorded",
+                hex::encode(coin.coin_id)
+            ))));
+        }
+        let parent = match parents.entry((height, coin.parent_coin_id)) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(unknown) => unknown.insert(
+                request_parent_spend(sink, stream, ctx.store, height, &coin.parent_coin_id, pending)
+                    .await?,
+            ),
+        };
+        if cat_lineage_holds(&wrapper, parent) {
+            store_detections(ctx.store, height, &[coin])?;
+        } else {
+            tracing::warn!(
+                "Block {}: coin {} matched at k={} under asset {} but was not created by a CAT \
+                 spend of that asset: not a payment, not stored",
+                height,
+                hex::encode(coin.coin_id),
+                coin.k,
+                hex::encode(wrapper.asset_id)
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Fetch and scan EVERY block the server holds in `start..=end`.
@@ -626,7 +830,9 @@ impl ScanContext<'_> {
 /// The range is requested in chunks with plain `GetBlockRange` (tweak points
 /// and outputs for each indexed block); nothing is pre-filtered. Progress
 /// (`last_scanned_height`) is recorded only after a whole chunk has arrived
-/// without a server error, so an interrupted chunk is fetched again in full.
+/// without a server error and the lineage of its CAT detections has been
+/// checked ([`accept_cat_outputs`]), so an interrupted chunk is fetched again
+/// in full.
 /// A server error fails the sync; the caller reconnects and resumes from the
 /// recorded height.
 ///
@@ -658,6 +864,9 @@ async fn sync_range(
         // The ChainInfo reply marks the end of the range response.
         send_client_message(sink, &ClientMessage::GetChainInfo).await?;
 
+        // Coins detected under a wrapper in this chunk; their lineage is
+        // checked once the whole chunk has arrived.
+        let mut unchecked: Vec<(u32, DetectedCoin)> = Vec::new();
         loop {
             match read_server_message(stream).await? {
                 ServerReply::BlockData {
@@ -671,7 +880,7 @@ async fn sync_range(
                     if height > end {
                         pending.push_back(block);
                     } else if height >= chunk_start {
-                        ctx.process_block(block).await?;
+                        ctx.process_block(block, &mut unchecked).await?;
                     }
                     // Heights below chunk_start are already scanned.
                 }
@@ -686,10 +895,11 @@ async fn sync_range(
                     )
                     .into());
                 }
-                ServerReply::BlockFilter { .. } => {}
+                ServerReply::BlockFilter { .. } | ServerReply::PuzzleReveal(_) => {}
             }
         }
 
+        accept_cat_outputs(sink, stream, ctx, unchecked, pending).await?;
         ctx.store.update_last_scanned_height(chunk_end)?;
         if chunk_end == u32::MAX {
             break;
@@ -953,7 +1163,9 @@ async fn sync_loop(
             .await?;
         }
 
-        ctx.process_block(block).await?;
+        let mut unchecked: Vec<(u32, DetectedCoin)> = Vec::new();
+        ctx.process_block(block, &mut unchecked).await?;
+        accept_cat_outputs(&mut sink, &mut stream, &ctx, unchecked, &mut pending).await?;
         store.update_last_scanned_height(height)?;
 
         live_block_count += 1;
@@ -1724,5 +1936,103 @@ mod tests {
         assert_eq!(Backoff::default().clamped(), Backoff::default());
         assert_eq!(clamp(ms(10), ms(250)), Backoff { initial: ms(10), max: ms(250) });
         assert_eq!(clamp(ms(10), ms(160)), Backoff { initial: ms(10), max: ms(160) });
+    }
+    // --- The served puzzle reveal of a CAT detection's parent ---
+
+    /// A coin whose puzzle is the 32-byte atom `[seed; 32]`, as the server
+    /// would serve it at `height`: (coin ID, message).
+    fn served_reveal(seed: u8, height: u32) -> ([u8; 32], ServedReveal) {
+        use sha2::{Digest, Sha256};
+
+        let atom = [seed; 32];
+        // The tree hash of an atom is sha256(0x01 || atom); its serialization
+        // is the length byte 0xa0 and the atom.
+        let puzzle_hash: [u8; 32] = Sha256::digest([&[1u8][..], &atom[..]].concat()).into();
+        let coin = Coin::new([seed; 32].into(), puzzle_hash.into(), 7);
+        let coin_id: [u8; 32] = coin.coin_id().into();
+        let served = ServedReveal {
+            coin_id: hex::encode(coin_id),
+            height,
+            parent_coin_info: hex::encode(coin.parent_coin_info),
+            puzzle_hash: hex::encode(puzzle_hash),
+            amount: 7,
+            puzzle_reveal: hex::encode([&[0xa0u8][..], &atom[..]].concat()),
+        };
+        (coin_id, served)
+    }
+
+    fn refusal(result: Result<CoinSpend, RefusedBlock>) -> String {
+        result.expect_err("the reveal must be refused").to_string()
+    }
+
+    #[test]
+    fn test_served_reveal_that_checks_out_is_the_parent_spend() {
+        let (coin_id, served) = served_reveal(3, 10);
+        let spend = served.parent_spend(&coin_id, 10).expect("the reveal checks out");
+        assert_eq!(<[u8; 32]>::from(spend.coin.coin_id()), coin_id);
+        assert_eq!(hex::encode(spend.puzzle_reveal.as_ref()), served.puzzle_reveal);
+    }
+
+    #[test]
+    fn test_served_reveal_for_another_request_is_refused() {
+        let (coin_id, served) = served_reveal(3, 10);
+        assert!(refusal(served.parent_spend(&coin_id, 11)).contains("answers another request"));
+        assert!(refusal(served.parent_spend(&[9; 32], 10)).contains("answers another request"));
+    }
+
+    #[test]
+    fn test_served_reveal_must_be_the_puzzle_of_the_coin() {
+        // The puzzle reveal of another coin, under this coin's fields.
+        let (coin_id, mut served) = served_reveal(3, 10);
+        served.puzzle_reveal = served_reveal(4, 10).1.puzzle_reveal;
+        assert!(refusal(served.parent_spend(&coin_id, 10)).contains("is not the puzzle of that coin"));
+
+        // Another coin's fields and reveal under this coin's ID.
+        let (_, mut other) = served_reveal(4, 10);
+        other.coin_id = hex::encode(coin_id);
+        assert!(refusal(other.parent_spend(&coin_id, 10)).contains("is not the puzzle of that coin"));
+
+        // Bytes that are not CLVM.
+        let (coin_id, mut served) = served_reveal(3, 10);
+        served.puzzle_reveal = "ff".to_string();
+        assert!(refusal(served.parent_spend(&coin_id, 10)).contains("is not the puzzle of that coin"));
+    }
+
+    #[test]
+    fn test_served_reveal_must_be_well_formed_and_bounded() {
+        let (coin_id, mut served) = served_reveal(3, 10);
+        served.puzzle_hash = "abcd".to_string();
+        assert!(refusal(served.parent_spend(&coin_id, 10)).contains("is not well-formed"));
+
+        let (coin_id, mut served) = served_reveal(3, 10);
+        served.puzzle_reveal = "zz".to_string();
+        assert!(refusal(served.parent_spend(&coin_id, 10)).contains("is not well-formed"));
+
+        let (coin_id, mut served) = served_reveal(3, 10);
+        served.puzzle_reveal = "00".repeat(MAX_PUZZLE_REVEAL_BYTES + 1);
+        assert!(refusal(served.parent_spend(&coin_id, 10)).contains("is longer than any puzzle reveal"));
+    }
+
+    #[test]
+    fn test_detected_coin_id_must_be_the_id_of_its_parent_puzzle_hash_and_amount() {
+        let parent = [0x21; 32];
+        let coin_puzzle_hash = [0x22; 32];
+        let coin_id: [u8; 32] = Coin::new(parent.into(), coin_puzzle_hash.into(), 55).coin_id().into();
+        let coin = DetectedCoin {
+            coin_id,
+            puzzle_hash: [0x23; 32],
+            coin_puzzle_hash,
+            wrapper: Some(Wrapper::cat([0x24; 32])),
+            amount: 55,
+            parent_coin_id: parent,
+            k: 0,
+            label: None,
+            tweak: sp_common::ScalarField::from_bytes_raw([1; 32]),
+        };
+        assert!(coin_id_is_consistent(&coin));
+        // The same coin named under another parent, as a server would name a
+        // counterfeit to borrow a CAT coin's lineage.
+        assert!(!coin_id_is_consistent(&DetectedCoin { parent_coin_id: [0x99; 32], ..coin.clone() }));
+        assert!(!coin_id_is_consistent(&DetectedCoin { amount: 56, ..coin }));
     }
 }

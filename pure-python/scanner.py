@@ -535,7 +535,14 @@ def process_block(
     still count as matches while scanning, so a dust output never hides the
     outputs that follow it.
 
-    Returns one dict per detected coin with keys coin_id, parent_coin_info,
+    A coin matched under a wrapper is reported only with CAT lineage
+    ("Accepting a CAT Output", cat_lineage_holds): the spend that created
+    it, which is one of this block's spends, is a cat_v2 spend of the same
+    asset. A coin without it (anyone can create a coin with puzzle hash
+    wrap(W, h)) is still a match of the scan, is named in a note on stderr,
+    and is not returned.
+
+    Returns one dict per received coin with keys coin_id, parent_coin_info,
     puzzle_hash (the bare one-time puzzle hash), coin_puzzle_hash (the coin's
     own puzzle hash: wrap(W, puzzle_hash), equal to puzzle_hash for XCH),
     spend_tweak (hex), amount, block_height, k, label, inputs and wrapper:
@@ -547,6 +554,21 @@ def process_block(
     detected = []
     for d in scan_block(scan_sk, spend_pk, coin_spends, additions, labels, output_filter):
         coin = d["coin"]
+        try:
+            accepted = cat_lineage_holds(d, coin_spends)
+        except ValueError as e:
+            # The parent of a coin created in this block is spent in this
+            # block; without its spend the block was not fetched whole.
+            raise RuntimeError(f"block {height}: {e}") from e
+        if not accepted:
+            print(
+                f"Block {height}: coin {d['coin_id'].hex()} matches under asset "
+                f"{d['wrapper'].asset_id.hex()} and has no CAT lineage (its parent "
+                f"{bytes(coin.parent_coin_info).hex()} is not a CAT spend of that asset). "
+                "It is not a payment and is not reported.",
+                file=sys.stderr,
+            )
+            continue
         detected.append({
             "coin_id": d["coin_id"].hex(),
             "parent_coin_info": bytes(coin.parent_coin_info).hex(),
@@ -635,9 +657,10 @@ def detect_coin(
     """Check one coin: scan the block that created it and look for the coin.
 
     Returns (coin_record, detection); detection is None when the coin is not
-    a silent payment to these keys. Scanning the whole block is what forms
-    the spend groups, so single-input and multi-input payments are both
-    found.
+    a silent payment to these keys, which includes a coin that matches under
+    a wrapper without CAT lineage (process_block). Scanning the whole block
+    is what forms the spend groups, so single-input and multi-input payments
+    are both found.
     """
     coin_id_hex = strip_0x(coin_id_hex)
     result = coinset_json("get_coin_record_by_name", "0x" + coin_id_hex)

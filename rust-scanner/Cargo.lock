@@ -2140,7 +2140,12 @@ version = "0.1.0"
 dependencies = [
  "chia-bls 0.41.1",
  "chia-protocol",
+ "chia-puzzle-types",
+ "chia-puzzles",
  "clap",
+ "clvm-traits",
+ "clvm-utils",
+ "clvmr",
  "futures-util",
  "hex",
  "rpassword",

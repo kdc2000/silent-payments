@@ -36,6 +36,13 @@ pub enum ClientMessage {
     /// Check spend status of coin IDs.
     #[serde(rename = "check_coin_status")]
     CheckCoinStatus { coin_ids: Vec<String> },
+
+    /// Request the puzzle reveal of the coin `coin_id`, spent in the block at
+    /// `height`. A client asks for the spend that created a coin it detected
+    /// under a wrapper, to check the coin's CAT lineage (CHIP-0057 "Accepting
+    /// a CAT Output"): the parent is spent in the block that creates the coin.
+    #[serde(rename = "get_puzzle_reveal")]
+    GetPuzzleReveal { coin_id: String, height: u32 },
 }
 
 /// Information about a coin output, serialized with hex-encoded byte fields.
@@ -130,6 +137,20 @@ pub enum ServerMessage {
     /// Coin spend status response.
     #[serde(rename = "coin_status")]
     CoinStatus { statuses: Vec<CoinStatusEntry> },
+
+    /// The coin `coin_id`, spent in the block at `height`, and its puzzle
+    /// reveal, hex-encoded. The receiver can check both without trusting the
+    /// sender: the coin's ID is the hash of `parent_coin_info`, `puzzle_hash`
+    /// and `amount`, and the reveal's tree hash is `puzzle_hash`.
+    #[serde(rename = "puzzle_reveal")]
+    PuzzleReveal {
+        coin_id: String,
+        height: u32,
+        parent_coin_info: String,
+        puzzle_hash: String,
+        amount: u64,
+        puzzle_reveal: String,
+    },
 }
 
 /// Spend status of a single coin.
@@ -141,6 +162,27 @@ pub struct CoinStatusEntry {
 }
 
 impl ServerMessage {
+    /// The PuzzleReveal message of the spend of `coin_id` among the coin
+    /// spends of the block at `height`, or None if the block spends no such
+    /// coin.
+    pub fn puzzle_reveal_of(
+        coin_spends: &[chia_protocol::CoinSpend],
+        coin_id: &[u8; 32],
+        height: u32,
+    ) -> Option<Self> {
+        let spend = coin_spends
+            .iter()
+            .find(|spend| <[u8; 32]>::from(spend.coin.coin_id()) == *coin_id)?;
+        Some(ServerMessage::PuzzleReveal {
+            coin_id: hex::encode(coin_id),
+            height,
+            parent_coin_info: hex::encode(spend.coin.parent_coin_info),
+            puzzle_hash: hex::encode(spend.coin.puzzle_hash),
+            amount: spend.coin.amount,
+            puzzle_reveal: hex::encode(spend.puzzle_reveal.as_ref()),
+        })
+    }
+
     /// Create a BlockData message from raw tweak bytes, output coins and the
     /// block's wrapper list.
     ///
@@ -381,6 +423,52 @@ mod tests {
             }
             _ => panic!("expected CheckCoinStatus"),
         }
+    }
+
+    #[test]
+    fn test_client_message_deserialize_get_puzzle_reveal() {
+        let msg: ClientMessage = serde_json::from_str(
+            r#"{"type":"get_puzzle_reveal","coin_id":"aabb","height":7}"#,
+        )
+        .unwrap();
+        match msg {
+            ClientMessage::GetPuzzleReveal { coin_id, height } => {
+                assert_eq!((coin_id.as_str(), height), ("aabb", 7));
+            }
+            _ => panic!("expected GetPuzzleReveal"),
+        }
+    }
+
+    #[test]
+    fn test_puzzle_reveal_of_names_the_spend_of_the_coin() {
+        use chia_protocol::{Coin, CoinSpend, Program};
+
+        let spend = |seed: u8| {
+            CoinSpend::new(
+                Coin::new([seed; 32].into(), [seed + 1; 32].into(), u64::from(seed)),
+                Program::from(vec![0xff, seed, 0x80]),
+                Program::from(vec![0x80]),
+            )
+        };
+        let spends = [spend(1), spend(5)];
+        let coin_id: [u8; 32] = spends[1].coin.coin_id().into();
+
+        let msg = ServerMessage::puzzle_reveal_of(&spends, &coin_id, 42).expect("spent in the block");
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "puzzle_reveal",
+                "coin_id": hex::encode(coin_id),
+                "height": 42,
+                "parent_coin_info": hex::encode([5u8; 32]),
+                "puzzle_hash": hex::encode([6u8; 32]),
+                "amount": 5,
+                "puzzle_reveal": "ff0580",
+            })
+        );
+        // A coin the block does not spend has no reveal there.
+        assert!(ServerMessage::puzzle_reveal_of(&spends, &[9u8; 32], 42).is_none());
     }
 
     #[test]

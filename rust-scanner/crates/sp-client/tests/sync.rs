@@ -11,7 +11,14 @@
 //! - the block at the server's `min_indexed_height` is scanned;
 //! - a block whose live push never arrives is fetched before the next pushed
 //!   block is scanned.
+//!
+//! A coin detected under a wrapper is stored only with CAT lineage (CHIP-0057
+//! "Accepting a CAT Output"). The real endpoint reads puzzle reveals from a
+//! Chia DB, which these tests do not have, so the CAT tests run against the
+//! scripted server, which answers `get_puzzle_reveal` from the spends it is
+//! given.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -19,6 +26,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chia_bls::{PublicKey, SecretKey};
+use chia_protocol::{Coin, CoinSpend, Program};
+use chia_puzzle_types::cat::CatArgs;
+use chia_puzzles::CAT_PUZZLE;
+use clvm_traits::ToClvm;
+use clvm_utils::{tree_hash, CurriedProgram};
+use clvmr::serde::{node_from_bytes, node_to_bytes};
+use clvmr::Allocator;
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
@@ -29,7 +43,7 @@ use sp_client::ws_client::{
 };
 use sp_common::{compute_input_hash, create_silent_payment_outputs, ScalarField, Wrapper};
 use sp_service::config::{Network, ServiceConfig};
-use sp_service::grouping::{GroupedBlock, SpendGroup};
+use sp_service::grouping::{group_spends, GroupedBlock, SpendGroup};
 use sp_service::tweak_index::{build_gcs_filter, TweakIndex};
 use sp_service::types::OutputCoin;
 use sp_service::ws::messages::ServerMessage;
@@ -51,9 +65,13 @@ fn sha256(data: &str) -> [u8; 32] {
 /// A block containing one single-input silent payment to the wallet, plus an
 /// unrelated output. Returns the block and the payment's coin ID.
 fn payment_block(height: u32) -> (GroupedBlock, [u8; 32]) {
+    payment_block_from(height, sha256(&format!("input-{height}")))
+}
+
+/// [`payment_block`] whose payment is made by the coin `input_coin_id`.
+fn payment_block_from(height: u32, input_coin_id: [u8; 32]) -> (GroupedBlock, [u8; 32]) {
     let (scan_sk, spend_sk) = wallet();
     let sender = SecretKey::from_seed(&sha256(&format!("sender-{height}")));
-    let input_coin_id = sha256(&format!("input-{height}"));
 
     let a_sum = ScalarField::from_bytes_raw(sender.to_bytes());
     let payment_ph = create_silent_payment_outputs(
@@ -99,23 +117,99 @@ fn payment_block(height: u32) -> (GroupedBlock, [u8; 32]) {
     (block, payment_coin_id)
 }
 
-/// A block containing one single-input silent payment to the wallet made in a
-/// CAT: the payment output's puzzle hash is `wrap(W, p)` for the one-time
-/// puzzle hash `p`, and the block's wrapper list is `[W]`. Returns the block,
-/// the payment's coin ID and the bare one-time puzzle hash `p`.
-fn cat_payment_block(height: u32, asset_id: [u8; 32]) -> (GroupedBlock, [u8; 32], [u8; 32]) {
-    let (mut block, payment_coin_id) = payment_block(height);
+/// A `cat_v2` coin of `asset_id` (its inner puzzle is an atom made from
+/// `seed`) as the service would give it to a client: the coin and its puzzle
+/// reveal. A coin this coin creates has CAT lineage in that asset.
+fn cat_parent_spend(seed: &str, asset_id: [u8; 32]) -> CoinSpend {
+    let mut a = Allocator::new();
+    let inner = a.new_atom(&sha256(seed)).unwrap();
+    let cat_mod = node_from_bytes(&mut a, &CAT_PUZZLE).unwrap();
+    let puzzle = CurriedProgram {
+        program: cat_mod,
+        args: CatArgs::new(asset_id.into(), inner),
+    }
+    .to_clvm(&mut a)
+    .unwrap();
+    let coin = Coin::new(
+        sha256(&format!("{seed}-parent")).into(),
+        tree_hash(&a, puzzle).into(),
+        2_000,
+    );
+    CoinSpend::new(
+        coin,
+        Program::from(node_to_bytes(&a, puzzle).unwrap()),
+        Program::from(vec![0x80]),
+    )
+}
+
+/// A coin in a bare (not CAT) puzzle, with its puzzle reveal: a parent that
+/// gives no CAT lineage.
+fn xch_parent_spend(seed: &str) -> CoinSpend {
+    let mut a = Allocator::new();
+    let puzzle = a.new_atom(&sha256(seed)).unwrap();
+    let coin = Coin::new(
+        sha256(&format!("{seed}-parent")).into(),
+        tree_hash(&a, puzzle).into(),
+        2_000,
+    );
+    CoinSpend::new(
+        coin,
+        Program::from(node_to_bytes(&a, puzzle).unwrap()),
+        Program::from(vec![0x80]),
+    )
+}
+
+/// A block containing one single-input silent payment to the wallet under the
+/// wrapper of `asset_id`, made by the coin of `parent`: the payment output's
+/// puzzle hash is `wrap(W, p)` for the one-time puzzle hash `p`, its coin ID
+/// is the ID of that coin, and the block's wrapper list is `[W]`. Returns the
+/// block, the payment's coin ID and the bare one-time puzzle hash `p`.
+///
+/// Whether the output is a CAT payment depends on `parent`: it is one when
+/// `parent` is a `cat_v2` spend of `asset_id`.
+fn wrapped_payment_block(
+    height: u32,
+    asset_id: [u8; 32],
+    parent: &CoinSpend,
+) -> (GroupedBlock, [u8; 32], [u8; 32]) {
+    let parent_id: [u8; 32] = parent.coin.coin_id().into();
+    let (mut block, synthetic_coin_id) = payment_block_from(height, parent_id);
     let wrapper = Wrapper::cat(asset_id);
     let payment = block
         .outputs
         .iter_mut()
-        .find(|o| <[u8; 32]>::try_from(o.coin_id.as_ref()).unwrap() == payment_coin_id)
+        .find(|o| <[u8; 32]>::try_from(o.coin_id.as_ref()).unwrap() == synthetic_coin_id)
         .unwrap();
     let payment_ph: [u8; 32] = payment.puzzle_hash.as_ref().try_into().unwrap();
     payment.puzzle_hash = wrapper.wrap(&payment_ph).into();
+    payment.coin_id = Coin::new(parent_id.into(), payment.puzzle_hash, payment.amount).coin_id();
+    let payment_coin_id: [u8; 32] = payment.coin_id.into();
     block.wrappers = vec![wrapper];
     block.groups[0].member_wrappers = vec![Some(wrapper)];
     (block, payment_coin_id, payment_ph)
+}
+
+/// [`wrapped_payment_block`] made by a `cat_v2` coin of `asset_id`: a CAT
+/// payment. Also returns the spend of that coin, the payment's parent.
+fn cat_payment_block(
+    height: u32,
+    asset_id: [u8; 32],
+) -> (GroupedBlock, [u8; 32], [u8; 32], CoinSpend) {
+    let parent = cat_parent_spend(&format!("cat-input-{height}"), asset_id);
+    let (block, coin_id, bare_ph) = wrapped_payment_block(height, asset_id, &parent);
+    (block, coin_id, bare_ph, parent)
+}
+
+/// The scripted server's answers to `get_puzzle_reveal`: for each of
+/// `spends`, spent at `height`, the message the service sends for it.
+fn reveals_at(height: u32, spends: &[CoinSpend]) -> HashMap<[u8; 32], ServerMessage> {
+    spends
+        .iter()
+        .map(|spend| {
+            let coin_id: [u8; 32] = spend.coin.coin_id().into();
+            (coin_id, ServerMessage::puzzle_reveal_of(spends, &coin_id, height).unwrap())
+        })
+        .collect()
 }
 
 /// A block with no spends and no outputs.
@@ -405,6 +499,36 @@ async fn start_scripted_server_with(
     late_blocks: Vec<GroupedBlock>,
     send_wrappers: bool,
 ) -> (String, Arc<AtomicBool>) {
+    start_script(Script {
+        blocks,
+        late_blocks,
+        omit_wrappers: !send_wrappers,
+        ..Default::default()
+    })
+    .await
+}
+
+/// What a scripted server serves on its one connection.
+#[derive(Clone, Default)]
+struct Script {
+    /// The blocks it holds from the start.
+    blocks: Vec<GroupedBlock>,
+    /// Blocks that become visible when the client subscribes.
+    late_blocks: Vec<GroupedBlock>,
+    /// Speak like a service built before wrapper lists.
+    omit_wrappers: bool,
+    /// Its answers to `get_puzzle_reveal`, by the coin asked for. A coin
+    /// without an entry gets an error, as from a service without a Chia DB.
+    reveals: HashMap<[u8; 32], ServerMessage>,
+    /// Blocks pushed, unasked, right after the subscription is acknowledged.
+    pushed_after_subscribe: Vec<GroupedBlock>,
+    /// Blocks pushed, unasked, just before the first puzzle reveal is sent.
+    pushed_before_first_reveal: Vec<GroupedBlock>,
+}
+
+/// Serve `script` on one connection. Returns the URL and a flag that is set
+/// once the client has closed the connection.
+async fn start_script(script: Script) -> (String, Arc<AtomicBool>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let closed = Arc::new(AtomicBool::new(false));
@@ -412,26 +536,23 @@ async fn start_scripted_server_with(
     tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let _set_closed_on_exit = SetOnDrop(closed_flag);
-        serve_scripted_connection(tcp, blocks, late_blocks, send_wrappers).await;
+        serve_scripted_connection(tcp, script).await;
     });
     (format!("ws://{addr}/ws"), closed)
 }
 
-/// Answer one connection as [`start_scripted_server_with`] describes, until
-/// the client closes it (or it fails).
-async fn serve_scripted_connection(
-    tcp: tokio::net::TcpStream,
-    blocks: Vec<GroupedBlock>,
-    late_blocks: Vec<GroupedBlock>,
-    send_wrappers: bool,
-) {
+/// Answer one connection as [`Script`] describes, until the client closes it
+/// (or it fails).
+async fn serve_scripted_connection(tcp: tokio::net::TcpStream, script: Script) {
     use futures_util::{SinkExt, StreamExt};
     use sp_service::ws::messages::ClientMessage;
     use tokio_tungstenite::tungstenite::Message;
 
     let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else { return };
-    let mut visible = blocks;
-    let mut late = late_blocks;
+    let mut visible = script.blocks;
+    let mut late = script.late_blocks;
+    let mut pushed_after_subscribe = script.pushed_after_subscribe;
+    let mut pushed_before_first_reveal = script.pushed_before_first_reveal;
     while let Some(Ok(msg)) = ws.next().await {
         let Ok(text) = msg.into_text() else { continue };
         let Ok(request) = serde_json::from_str::<ClientMessage>(&text) else { continue };
@@ -450,7 +571,23 @@ async fn serve_scripted_connection(
                 .collect(),
             ClientMessage::Subscribe => {
                 visible.append(&mut late);
-                vec![chain_info(&visible)]
+                let mut replies = vec![chain_info(&visible)];
+                replies.extend(pushed_after_subscribe.iter().map(live_push));
+                visible.append(&mut pushed_after_subscribe);
+                replies
+            }
+            ClientMessage::GetPuzzleReveal { coin_id, .. } => {
+                let mut replies: Vec<ServerMessage> =
+                    pushed_before_first_reveal.iter().map(live_push).collect();
+                visible.append(&mut pushed_before_first_reveal);
+                let asked: Option<[u8; 32]> =
+                    hex::decode(&coin_id).ok().and_then(|b| b.try_into().ok());
+                replies.push(asked.and_then(|id| script.reveals.get(&id).cloned()).unwrap_or(
+                    ServerMessage::Error {
+                        message: format!("puzzle reveal of coin {coin_id}: not available"),
+                    },
+                ));
+                replies
             }
             _ => vec![ServerMessage::Error {
                 message: "not available".to_string(),
@@ -458,7 +595,7 @@ async fn serve_scripted_connection(
         };
         for reply in replies {
             let mut json = serde_json::to_value(&reply).unwrap();
-            if !send_wrappers && json["type"] == "block_data" {
+            if script.omit_wrappers && json["type"] == "block_data" {
                 json.as_object_mut().unwrap().remove("wrappers");
             }
             if ws.send(Message::Text(json.to_string().into())).await.is_err() {
@@ -492,7 +629,8 @@ async fn start_counting_server(answer: Answer) -> (String, Arc<Mutex<Vec<Instant
             tokio::spawn(async move {
                 match answer {
                     Answer::WithoutWrapperLists(blocks) => {
-                        serve_scripted_connection(tcp, blocks, vec![], false).await
+                        let script = Script { blocks, omit_wrappers: true, ..Default::default() };
+                        serve_scripted_connection(tcp, script).await
                     }
                     Answer::HangUp => {
                         if let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await {
@@ -565,16 +703,18 @@ async fn blocks_indexed_between_catch_up_and_subscribe_are_scanned() {
 
 #[tokio::test]
 async fn test_cat_payment_is_detected_through_the_served_wrapper_list() {
-    // One CAT payment through the real stack: the service's tweak index
-    // stores the block's wrapper list, GetBlockRange serves it beside the
-    // tweak points, and the client scans every output bare and under it.
+    // One CAT payment: the server sends the block's wrapper list beside the
+    // tweak points, the client scans every output bare and under it, asks
+    // for the puzzle reveal of the payment's parent, and stores the coin
+    // because that parent is a cat_v2 spend of the asset.
     let asset_id = sha256("asset-under-test");
-    let mut index = TweakIndex::open_in_memory().unwrap();
-    index_block(&mut index, &empty_block(5));
-    let (block_10, coin_10, bare_ph) = cat_payment_block(10, asset_id);
-    index_block(&mut index, &block_10);
-    index_block(&mut index, &empty_block(11));
-    let (url, _state) = start_server(index).await;
+    let (block_10, coin_10, bare_ph, parent) = cat_payment_block(10, asset_id);
+    let (url, _closed) = start_script(Script {
+        blocks: vec![empty_block(5), block_10, empty_block(11)],
+        reveals: reveals_at(10, &[parent]),
+        ..Default::default()
+    })
+    .await;
 
     let (_tmp, store) = open_store();
     sync_to_height(&url, &store, 11).await;
@@ -652,10 +792,10 @@ async fn block_data_without_a_wrapper_list_is_refused_and_records_no_progress() 
 /// Block 10 with one CAT payment to the wallet and three distinct wrappers
 /// in its wrapper list (the payment is under the first). Returns the block
 /// and the payment's coin ID.
-fn cat_payment_block_with_three_wrappers() -> (GroupedBlock, [u8; 32]) {
-    let (mut block, coin, _bare_ph) = cat_payment_block(10, [0xca; 32]);
+fn cat_payment_block_with_three_wrappers() -> (GroupedBlock, [u8; 32], CoinSpend) {
+    let (mut block, coin, _bare_ph, parent) = cat_payment_block(10, [0xca; 32]);
     block.wrappers.extend([Wrapper::cat([0x01; 32]), Wrapper::cat([0x02; 32])]);
-    (block, coin)
+    (block, coin, parent)
 }
 
 #[tokio::test]
@@ -668,7 +808,7 @@ async fn block_over_the_scan_work_budget_is_refused_and_records_no_progress() {
     //
     // Session 1, budget 11: the block is refused, the connection dropped,
     // and no progress is recorded.
-    let (block_10, _coin_10) = cat_payment_block_with_three_wrappers();
+    let (block_10, _coin_10, _parent) = cat_payment_block_with_three_wrappers();
     let (url, closed) =
         start_scripted_server_with(vec![empty_block(5), block_10], vec![], true).await;
     let (_tmp, store) = open_store();
@@ -692,9 +832,13 @@ async fn block_over_the_scan_work_budget_is_refused_and_records_no_progress() {
     // Session 2, budget 12, a fresh server and store with the same block: it
     // is scanned and the payment detected. Only the budget differs between
     // the sessions, so the refusal above is the budget's.
-    let (block_10, coin_10) = cat_payment_block_with_three_wrappers();
-    let (url, _closed) =
-        start_scripted_server_with(vec![empty_block(5), block_10], vec![], true).await;
+    let (block_10, coin_10, parent) = cat_payment_block_with_three_wrappers();
+    let (url, _closed) = start_script(Script {
+        blocks: vec![empty_block(5), block_10],
+        reveals: reveals_at(10, &[parent]),
+        ..Default::default()
+    })
+    .await;
     let (_tmp, store) = open_store();
     with_client_budget(
         &url,
@@ -927,4 +1071,268 @@ async fn block_data_with_an_empty_wrapper_list_is_scanned() {
     let (_tmp, store) = open_store();
     sync_to_height(&url, &store, 10).await;
     assert_eq!(detected_coin_ids(&store), vec![coin_10]);
+}
+
+// -------------------------------------------------------------------------
+// Accepting a CAT output: the lineage check
+// -------------------------------------------------------------------------
+
+/// The recipient of the block vector file (`pure-python/block_vectors.json`):
+/// its scan secret key and spend PUBLIC key, and the `counterfeit_cat_output`
+/// block's coin spends.
+fn counterfeit_vector() -> (SecretKey, PublicKey, Vec<CoinSpend>, serde_json::Value) {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../pure-python/block_vectors.json");
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let vector = file["vectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "counterfeit_cat_output")
+        .expect("the counterfeit_cat_output vector")
+        .clone();
+    let bytes = |v: &serde_json::Value| hex::decode(v.as_str().unwrap()).unwrap();
+    let h32 = |v: &serde_json::Value| <[u8; 32]>::try_from(bytes(v)).unwrap();
+    let scan_sk = SecretKey::from_bytes(&h32(&vector["recipient"]["scan_sk"])).unwrap();
+    let spend_pk =
+        PublicKey::from_bytes(&bytes(&vector["recipient"]["spend_pk"]).try_into().unwrap()).unwrap();
+    let spends = vector["removals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            CoinSpend::new(
+                Coin::new(
+                    h32(&r["coin"]["parent_coin_info"]).into(),
+                    h32(&r["coin"]["puzzle_hash"]).into(),
+                    r["coin"]["amount"].as_u64().unwrap(),
+                ),
+                Program::from(bytes(&r["puzzle_reveal"])),
+                Program::from(bytes(&r["solution"])),
+            )
+        })
+        .collect();
+    (scan_sk, spend_pk, spends, vector)
+}
+
+#[tokio::test]
+async fn counterfeit_cat_output_is_matched_and_not_stored() {
+    // The block of the block vector file's counterfeit_cat_output, grouped
+    // as the service groups it and served at height 10. A CAT coin pays the
+    // recipient a CAT output; an XCH coin creates a coin with puzzle hash
+    // wrap(W, h) at k = 0 and an XCH output at k = 1. The client stores the
+    // CAT output and the XCH output, and not the counterfeit: the scan went
+    // on past it to k = 1, and its parent is not a CAT spend.
+    let (scan_sk, spend_pk, spends, vector) = counterfeit_vector();
+    let block_10 = group_spends(10, sha256("header-10").into(), &spends);
+    let (url, _closed) = start_script(Script {
+        blocks: vec![empty_block(5), block_10, empty_block(11)],
+        reveals: reveals_at(10, &spends),
+        ..Default::default()
+    })
+    .await;
+
+    let (_tmp, store) = open_store();
+    tokio::select! {
+        _ = run_client(&url, &store, &scan_sk, &spend_pk, 1, DEFAULT_MAX_SCAN_WORK) => unreachable!(),
+        out = tokio::time::timeout(
+            Duration::from_secs(20),
+            wait_until(|| store.get_last_scanned_height().unwrap() >= 11),
+        ) => out.expect("client did not sync in time"),
+    }
+
+    let detections = vector["expected"]["detections"].as_array().unwrap();
+    let id = |n: usize| -> [u8; 32] {
+        hex::decode(detections[n]["coin_id"].as_str().unwrap()).unwrap().try_into().unwrap()
+    };
+    let (genuine, counterfeit, xch) = (id(0), id(1), id(2));
+    assert_eq!(
+        vector["expected"]["not_accepted"][0]["coin_id"],
+        detections[1]["coin_id"],
+        "the file's counterfeit is its second detection"
+    );
+
+    let coins = store.list_detected_coins().unwrap();
+    let mut stored: Vec<([u8; 32], u32, bool)> =
+        coins.iter().map(|c| (c.coin_id, c.k, c.wrapper.is_some())).collect();
+    stored.sort();
+    let mut expected = vec![(genuine, 0, true), (xch, 1, false)];
+    expected.sort();
+    assert_eq!(stored, expected, "the CAT output and the XCH output at k = 1");
+    assert!(coins.iter().all(|c| c.coin_id != counterfeit), "the counterfeit is not stored");
+}
+
+#[tokio::test]
+async fn wrapped_coin_created_by_a_coin_that_is_not_a_cat_is_not_stored() {
+    // Block 10: a coin in a bare puzzle creates a coin with puzzle hash
+    // wrap(W, p) for the wallet's one-time puzzle hash p. Block 11: an XCH
+    // payment. The client scans both, stores the XCH payment, and records
+    // progress: a counterfeit is not a reason to stop.
+    let asset_id = sha256("asset-under-test");
+    let parent = xch_parent_spend("not-a-cat");
+    let (block_10, counterfeit, _bare_ph) = wrapped_payment_block(10, asset_id, &parent);
+    let (block_11, coin_11) = payment_block(11);
+    let (url, _closed) = start_script(Script {
+        blocks: vec![empty_block(5), block_10, block_11],
+        reveals: reveals_at(10, &[parent]),
+        ..Default::default()
+    })
+    .await;
+
+    let (_tmp, store) = open_store();
+    sync_to_height(&url, &store, 11).await;
+    assert_eq!(detected_coin_ids(&store), vec![coin_11]);
+    assert!(!detected_coin_ids(&store).contains(&counterfeit));
+}
+
+#[tokio::test]
+async fn cat_parent_of_another_asset_gives_no_lineage() {
+    // The parent is a cat_v2 spend, of another asset than the wrapper the
+    // coin matched under: not lineage, the coin is not stored.
+    let asset_id = sha256("asset-under-test");
+    let parent = cat_parent_spend("another-asset-input", sha256("another-asset"));
+    let (block_10, _coin_10, _bare_ph) = wrapped_payment_block(10, asset_id, &parent);
+    let (url, _closed) = start_script(Script {
+        blocks: vec![empty_block(5), block_10, empty_block(11)],
+        reveals: reveals_at(10, &[parent]),
+        ..Default::default()
+    })
+    .await;
+
+    let (_tmp, store) = open_store();
+    sync_to_height(&url, &store, 11).await;
+    assert!(detected_coin_ids(&store).is_empty());
+}
+
+/// Run the client against a scripted server until it drops the connection or
+/// records progress. Returns the store.
+async fn until_closed_or_progress(script: Script) -> (tempfile::NamedTempFile, CoinStore, bool) {
+    let (url, closed) = start_script(script).await;
+    let (tmp, store) = open_store();
+    with_client(
+        &url,
+        &store,
+        wait_until(|| {
+            closed.load(Ordering::SeqCst) || store.get_last_scanned_height().unwrap() > 0
+        }),
+    )
+    .await;
+    let dropped = closed.load(Ordering::SeqCst);
+    (tmp, store, dropped)
+}
+
+#[tokio::test]
+async fn cat_detection_without_a_puzzle_reveal_is_not_stored_and_records_no_progress() {
+    // The server cannot give the parent's puzzle reveal (a service without a
+    // Chia DB, or one built before get_puzzle_reveal, answers with an error).
+    // The client can neither accept nor reject the coin, so it stores nothing
+    // of it and records no progress: the block is scanned again once a
+    // server can answer.
+    let (block_10, _coin_10, _bare_ph, _parent) = cat_payment_block(10, sha256("asset-under-test"));
+    let (_tmp, store, dropped) = until_closed_or_progress(Script {
+        blocks: vec![empty_block(5), block_10, empty_block(11)],
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(store.get_last_scanned_height().unwrap(), 0, "no progress is recorded");
+    assert!(detected_coin_ids(&store).is_empty(), "the unchecked CAT coin is not stored");
+    assert!(dropped, "the client drops the connection");
+}
+
+#[tokio::test]
+async fn puzzle_reveal_that_is_not_the_parents_puzzle_is_refused() {
+    // The parent is not a CAT. The server answers the request for its puzzle
+    // reveal with the parent's own coin and the puzzle reveal of a real
+    // cat_v2 coin of the asset: a lie that would give the counterfeit its
+    // lineage. The reveal does not hash to the parent's puzzle hash, so the
+    // client refuses the block.
+    let asset_id = sha256("asset-under-test");
+    let parent = xch_parent_spend("not-a-cat");
+    let cat = cat_parent_spend("a-real-cat", asset_id);
+    let (block_10, _counterfeit, _bare_ph) = wrapped_payment_block(10, asset_id, &parent);
+    let parent_id: [u8; 32] = parent.coin.coin_id().into();
+    let lie = ServerMessage::PuzzleReveal {
+        coin_id: hex::encode(parent_id),
+        height: 10,
+        parent_coin_info: hex::encode(parent.coin.parent_coin_info),
+        puzzle_hash: hex::encode(parent.coin.puzzle_hash),
+        amount: parent.coin.amount,
+        puzzle_reveal: hex::encode(cat.puzzle_reveal.as_ref()),
+    };
+    let (_tmp, store, dropped) = until_closed_or_progress(Script {
+        blocks: vec![empty_block(5), block_10.clone(), empty_block(11)],
+        reveals: HashMap::from([(parent_id, lie)]),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(store.get_last_scanned_height().unwrap(), 0, "no progress is recorded");
+    assert!(detected_coin_ids(&store).is_empty(), "nothing is stored on a false reveal");
+    assert!(dropped, "the client drops the connection");
+
+    // The other lie: the whole spend of the real CAT coin, under the
+    // parent's ID. It is not the coin asked for.
+    let lie = ServerMessage::PuzzleReveal {
+        coin_id: hex::encode(parent_id),
+        height: 10,
+        parent_coin_info: hex::encode(cat.coin.parent_coin_info),
+        puzzle_hash: hex::encode(cat.coin.puzzle_hash),
+        amount: cat.coin.amount,
+        puzzle_reveal: hex::encode(cat.puzzle_reveal.as_ref()),
+    };
+    let (_tmp, store, dropped) = until_closed_or_progress(Script {
+        blocks: vec![empty_block(5), block_10, empty_block(11)],
+        reveals: HashMap::from([(parent_id, lie)]),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(store.get_last_scanned_height().unwrap(), 0);
+    assert!(detected_coin_ids(&store).is_empty());
+    assert!(dropped);
+}
+
+#[tokio::test]
+async fn output_named_under_a_parent_that_is_not_its_own_is_refused() {
+    // The server names a real cat_v2 coin as the parent of an output whose
+    // coin ID is not the ID of (that parent, puzzle hash, amount): the way to
+    // lend a counterfeit the lineage of a CAT coin. The lineage check would
+    // pass on the named parent, so the client checks the name first.
+    let (mut block_10, coin_10, _bare_ph, parent) = cat_payment_block(10, sha256("asset-under-test"));
+    let payment = block_10
+        .outputs
+        .iter_mut()
+        .find(|o| <[u8; 32]>::from(o.coin_id) == coin_10)
+        .unwrap();
+    payment.coin_id = sha256("a coin of another parent").into();
+    let (_tmp, store, dropped) = until_closed_or_progress(Script {
+        blocks: vec![empty_block(5), block_10, empty_block(11)],
+        reveals: reveals_at(10, &[parent]),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(store.get_last_scanned_height().unwrap(), 0, "no progress is recorded");
+    assert!(detected_coin_ids(&store).is_empty(), "the output is not stored");
+    assert!(dropped, "the client drops the connection");
+}
+
+#[tokio::test]
+async fn cat_payment_in_a_pushed_block_is_checked_and_a_push_in_between_is_kept() {
+    // Catch-up ends at block 11. Block 12, pushed live, holds a CAT payment;
+    // while the client waits for the puzzle reveal of its parent the server
+    // pushes block 13, an XCH payment. The client stores the CAT coin, then
+    // scans block 13 from its queue: no push is lost to the wait.
+    let asset_id = sha256("asset-under-test");
+    let (block_10, coin_10) = payment_block(10);
+    let (block_12, coin_12, _bare_ph, parent) = cat_payment_block(12, asset_id);
+    let (block_13, coin_13) = payment_block(13);
+    let (url, _closed) = start_script(Script {
+        blocks: vec![empty_block(5), block_10, empty_block(11)],
+        reveals: reveals_at(12, &[parent]),
+        pushed_after_subscribe: vec![block_12],
+        pushed_before_first_reveal: vec![block_13],
+        ..Default::default()
+    })
+    .await;
+
+    let (_tmp, store) = open_store();
+    sync_to_height(&url, &store, 13).await;
+    assert_eq!(detected_coin_ids(&store), vec![coin_10, coin_12, coin_13]);
 }

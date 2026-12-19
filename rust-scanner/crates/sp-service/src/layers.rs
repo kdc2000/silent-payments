@@ -118,11 +118,27 @@ pub fn coin_wrapper(coin_spend: &CoinSpend) -> Option<Wrapper> {
 /// its index k, and is not a payment.
 ///
 /// The check needs the parent's coin spend, which tweak points do not carry.
-/// `sp-client` stores a detection with its `parent_coin_id` and does not make
-/// this check; a wallet built on it must, before it treats a CAT coin as
-/// received.
+/// `sp-client` asks the service for the parent's puzzle reveal
+/// (`get_puzzle_reveal`), checks it with [`is_spend_of`], and stores a CAT
+/// coin only if this holds.
 pub fn cat_lineage_holds(wrapper: &Wrapper, parent_spend: &CoinSpend) -> bool {
     coin_wrapper(parent_spend).is_some_and(|parent| parent.asset_id == wrapper.asset_id)
+}
+
+/// Whether `coin_spend` names the coin `coin_id` with its real puzzle: the
+/// coin's ID is `coin_id`, and the tree hash of the puzzle reveal is the
+/// coin's puzzle hash. A puzzle reveal received from another party passes
+/// this only if it is the puzzle of that coin, so it can be trusted as far
+/// as the coin ID is. The solution is not looked at.
+pub fn is_spend_of(coin_spend: &CoinSpend, coin_id: &[u8; 32]) -> bool {
+    if <[u8; 32]>::from(coin_spend.coin.coin_id()) != *coin_id {
+        return false;
+    }
+    let mut a = Allocator::new();
+    let Ok(puzzle) = node_from_bytes(&mut a, coin_spend.puzzle_reveal.as_ref()) else {
+        return false;
+    };
+    tree_hash(&a, puzzle).to_bytes() == <[u8; 32]>::from(coin_spend.coin.puzzle_hash)
 }
 
 /// [`coin_wrapper`] over an already deserialized puzzle reveal: (asset_id,
@@ -223,6 +239,40 @@ mod tests {
     use clvmr::serde::node_from_bytes;
 
     const ASSET: [u8; 32] = [0xa1; 32];
+
+    /// `is_spend_of`: the coin has the ID asked for and the puzzle reveal is
+    /// that coin's puzzle. A reveal of another puzzle, a reveal that does not
+    /// deserialize and another coin ID all fail.
+    #[test]
+    fn test_is_spend_of_checks_the_coin_id_and_the_puzzle_reveal() {
+        let spend = make_standard_spend([7; 32].into(), synthetic_pk(1), 1_000, &[]);
+        let coin_id: [u8; 32] = spend.coin.coin_id().into();
+        assert!(is_spend_of(&spend, &coin_id));
+        assert!(!is_spend_of(&spend, &[0x11; 32]));
+
+        let other = make_standard_spend([7; 32].into(), synthetic_pk(2), 1_000, &[]);
+        let wrong_reveal = CoinSpend::new(spend.coin, other.puzzle_reveal.clone(), spend.solution.clone());
+        assert!(!is_spend_of(&wrong_reveal, &coin_id));
+        let not_clvm = CoinSpend::new(spend.coin, Program::from(vec![0xff]), spend.solution.clone());
+        assert!(!is_spend_of(&not_clvm, &coin_id));
+
+        // The solution plays no part.
+        let no_solution = CoinSpend::new(spend.coin, spend.puzzle_reveal.clone(), Program::from(vec![0x80]));
+        assert!(is_spend_of(&no_solution, &coin_id));
+    }
+
+    /// `cat_lineage_holds`: a cat_v2 parent of the wrapper's asset, with or
+    /// without a revocation layer on either side; not a standard-puzzle
+    /// parent, and not a cat_v2 parent of another asset.
+    #[test]
+    fn test_cat_lineage_holds_for_a_cat_parent_of_the_same_asset() {
+        let cat = make_cat_spend([7; 32].into(), ASSET, synthetic_pk(1), 1_000, &[create_coin(&[9; 32], 1_000)]);
+        let xch = make_standard_spend([7; 32].into(), synthetic_pk(1), 1_000, &[]);
+        assert!(cat_lineage_holds(&Wrapper::cat(ASSET), &cat));
+        assert!(cat_lineage_holds(&Wrapper::revocable(ASSET, [0x33; 32]), &cat));
+        assert!(!cat_lineage_holds(&Wrapper::cat([0xb2; 32]), &cat));
+        assert!(!cat_lineage_holds(&Wrapper::cat(ASSET), &xch));
+    }
     const ASSET_B: [u8; 32] = [0xb2; 32];
     const HIDDEN: [u8; 32] = [0x99; 32];
     const HIDDEN_LOW: [u8; 32] = [0x55; 32];

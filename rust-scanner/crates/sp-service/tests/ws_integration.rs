@@ -21,6 +21,17 @@ async fn setup_test_server() -> (
     Arc<AppState>,
     broadcast::Sender<ServerMessage>,
 ) {
+    setup_test_server_with(None).await
+}
+
+/// [`setup_test_server`] over the Chia DB `chia_db`, if any.
+async fn setup_test_server_with(
+    chia_db: Option<Mutex<sp_service::block_reader::ChiaBlockReader>>,
+) -> (
+    std::net::SocketAddr,
+    Arc<AppState>,
+    broadcast::Sender<ServerMessage>,
+) {
     let mut index = TweakIndex::open_in_memory().unwrap();
 
     // Block 100: one output
@@ -73,7 +84,7 @@ async fn setup_test_server() -> (
         block_tx: block_tx.clone(),
         tip_height: AtomicU32::new(200),
         config,
-        chia_db: None,
+        chia_db,
     });
 
     let app = create_router(state.clone());
@@ -581,4 +592,112 @@ async fn test_network_config() {
         start_height: None,
     };
     assert_eq!(config.network.to_string(), "mainnet");
+}
+
+/// GetPuzzleReveal answers with an error that names the request when the
+/// service has no Chia DB to read the block from, and when the coin ID is not
+/// 32 bytes of hex.
+#[tokio::test]
+async fn test_get_puzzle_reveal_unavailable() {
+    let (addr, _state, _tx) = setup_test_server().await;
+    let mut ws = connect_client(addr).await;
+
+    let coin_id = "ab".repeat(32);
+    ws.send(Message::Text(
+        format!(r#"{{"type":"get_puzzle_reveal","coin_id":"{coin_id}","height":100}}"#).into(),
+    ))
+    .await
+    .unwrap();
+    let resp = read_message(&mut ws).await;
+    assert_eq!(resp["type"], "error");
+    let message = resp["message"].as_str().unwrap();
+    assert!(message.starts_with(&format!("puzzle reveal of coin {coin_id} at height 100")), "{message}");
+    assert!(message.contains("no Chia DB"), "{message}");
+
+    ws.send(Message::Text(
+        r#"{"type":"get_puzzle_reveal","coin_id":"aabb","height":100}"#.into(),
+    ))
+    .await
+    .unwrap();
+    let resp = read_message(&mut ws).await;
+    assert_eq!(resp["type"], "error");
+    assert!(resp["message"].as_str().unwrap().contains("not 32 bytes of hex"));
+
+    ws.close(None).await.ok();
+}
+
+/// GetPuzzleReveal against a local Chia full node database: the service runs
+/// the block's generator and answers with the coin and its puzzle reveal,
+/// which check out against the coin ID (`layers::is_spend_of`); a coin the
+/// block does not spend is an error. Without a database there is nothing to
+/// read: the test prints a SKIP line and returns.
+#[tokio::test]
+async fn test_get_puzzle_reveal_from_the_chia_db() {
+    use chia_protocol::{Coin, CoinSpend, Program};
+    use sp_service::block_reader::ChiaBlockReader;
+    use sp_service::generator::extract_coin_spends;
+    use sp_service::layers::is_spend_of;
+
+    let db_path = std::env::var_os("HOME")
+        .map(|home| std::path::PathBuf::from(home).join(".chia/mainnet/db/blockchain_v2_mainnet.sqlite"));
+    let Some(db_path) = db_path.filter(|path| path.exists()) else {
+        eprintln!("SKIP: no Chia DB to read");
+        return;
+    };
+
+    // The newest block, at least 10 below the peak, that spends a coin.
+    let reader = ChiaBlockReader::open(&db_path).expect("open the Chia DB read-only");
+    let peak = reader.get_peak_height().unwrap().expect("a peak");
+    let (height, spends) = (0..200)
+        .map(|back| peak - 10 - back)
+        .find_map(|height| {
+            let (_, block) = reader.read_block(height).unwrap()?;
+            let spends = extract_coin_spends(&reader, &block).unwrap();
+            (!spends.is_empty()).then_some((height, spends))
+        })
+        .expect("a transaction block among the last 200");
+    let spend = &spends[spends.len() / 2];
+    let coin_id: [u8; 32] = spend.coin.coin_id().into();
+
+    let (addr, _state, _tx) = setup_test_server_with(Some(Mutex::new(reader))).await;
+    let mut ws = connect_client(addr).await;
+    let ask = |coin_id: [u8; 32]| {
+        Message::Text(
+            format!(
+                r#"{{"type":"get_puzzle_reveal","coin_id":"{}","height":{height}}}"#,
+                hex::encode(coin_id)
+            )
+            .into(),
+        )
+    };
+
+    ws.send(ask(coin_id)).await.unwrap();
+    let msg = timeout(Duration::from_secs(60), ws.next()).await.unwrap().unwrap().unwrap();
+    let resp: serde_json::Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+    assert_eq!(resp["type"], "puzzle_reveal", "{resp}");
+    assert_eq!(resp["coin_id"], hex::encode(coin_id));
+    assert_eq!(resp["height"], height);
+    let h32 = |key: &str| -> [u8; 32] {
+        hex::decode(resp[key].as_str().unwrap()).unwrap().try_into().unwrap()
+    };
+    let served = CoinSpend::new(
+        Coin::new(
+            h32("parent_coin_info").into(),
+            h32("puzzle_hash").into(),
+            resp["amount"].as_u64().unwrap(),
+        ),
+        Program::from(hex::decode(resp["puzzle_reveal"].as_str().unwrap()).unwrap()),
+        Program::from(vec![0x80]),
+    );
+    assert!(is_spend_of(&served, &coin_id), "the served reveal is the puzzle of the coin");
+    assert_eq!(served.puzzle_reveal, spend.puzzle_reveal);
+
+    // A coin the block does not spend.
+    ws.send(ask([0x5a; 32])).await.unwrap();
+    let msg = timeout(Duration::from_secs(60), ws.next()).await.unwrap().unwrap().unwrap();
+    let resp: serde_json::Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+    assert_eq!(resp["type"], "error");
+    assert!(resp["message"].as_str().unwrap().contains("does not spend that coin"), "{resp}");
+
+    ws.close(None).await.ok();
 }

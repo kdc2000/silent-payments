@@ -26,6 +26,7 @@ import pytest
 from chia_rs import Coin, CoinSpend, G1Element, PrivateKey, Program
 
 import gen_block_vectors
+import scanner as scanner_module
 from groups import block_wrappers, children, conditions
 from layers import Wrapper, coin_wrapper, eligible_spend, wrap_puzzle_hash
 from scanner import (
@@ -402,6 +403,82 @@ def test_cat_lineage_needs_the_parent_spend_and_the_same_asset():
 
     other_asset = Wrapper(bytes(32), genuine["wrapper"].hidden_puzzle_hash)
     assert cat_lineage_holds({**genuine, "wrapper": other_asset}, spends) is False
+
+
+def _counterfeit_block(monkeypatch):
+    """Serve the counterfeit_cat_output block as block 9 of the chain the
+    scanner CLI reads. Returns (keys, genuine, counterfeit, xch): the
+    recipient's (scan_sk, spend_pk, labels) and the file's three detections."""
+    vector = by_name("counterfeit_cat_output")
+    spends, additions = coin_spends_of(vector), additions_of(vector)
+    monkeypatch.setattr(scanner_module, "fetch_block", lambda height: (spends, additions))
+    genuine, counterfeit, xch = vector["expected"]["detections"]
+    assert [e["coin_id"] for e in vector["expected"]["not_accepted"]] == [counterfeit["coin_id"]]
+    return recipient_of(vector), genuine, counterfeit, xch
+
+
+def test_the_scanner_cli_does_not_report_a_counterfeit_cat_output(monkeypatch, capsys):
+    """scanner.process_block, which the range scanner, scan_coin.py and
+    spend_coin.py all go through, reports the CAT payment and the XCH output
+    at k = 1 and leaves the counterfeit out, with a note on stderr."""
+    (scan_sk, spend_pk, labels), genuine, counterfeit, xch = _counterfeit_block(monkeypatch)
+
+    results = scanner_module.process_block(9, scan_sk, spend_pk, labels)
+    assert [(r["coin_id"], r["k"]) for r in results] == [(genuine["coin_id"], 0), (xch["coin_id"], 1)]
+    assert results[0]["wrapper"] == genuine["wrapper"] and results[1]["wrapper"] is None
+
+    err = capsys.readouterr().err
+    assert counterfeit["coin_id"] in err and "no CAT lineage" in err
+    assert genuine["coin_id"] not in err and xch["coin_id"] not in err
+
+    # The amount policy filters reports, not matches: with both wrapped coins
+    # below it, the XCH output is still found at k = 1.
+    amounts = {r["coin_id"]: r["amount"] for r in results}
+    assert amounts[genuine["coin_id"]] < amounts[xch["coin_id"]]
+    results = scanner_module.process_block(9, scan_sk, spend_pk, labels, min_amount=amounts[genuine["coin_id"]] + 1)
+    assert [(r["coin_id"], r["k"]) for r in results] == [(xch["coin_id"], 1)]
+
+
+def test_detect_coin_finds_no_payment_in_a_counterfeit_cat_output(monkeypatch):
+    """detect_coin (scan_coin.py, spend_coin.py) on the three coins of the
+    block: the counterfeit is not a detection."""
+    (scan_sk, spend_pk, labels), genuine, counterfeit, xch = _counterfeit_block(monkeypatch)
+    monkeypatch.setattr(
+        scanner_module, "coinset_json",
+        lambda command, *args: {"success": True, "coin_record": {"confirmed_block_index": 9}},
+    )
+    found = {
+        entry["coin_id"]: scanner_module.detect_coin(entry["coin_id"], scan_sk, spend_pk, labels)[1]
+        for entry in (genuine, counterfeit, xch)
+    }
+    assert found[counterfeit["coin_id"]] is None
+    assert found[genuine["coin_id"]]["k"] == 0 and found[xch["coin_id"]]["k"] == 1
+
+
+def test_process_block_stops_when_the_parent_spend_is_missing(monkeypatch):
+    """A block served without the spend of a CAT detection's parent cannot be
+    checked: process_block raises RuntimeError (the range scanner then stops
+    at that block and names the height to resume from)."""
+    vector = by_name("counterfeit_cat_output")
+    spends, additions = coin_spends_of(vector), additions_of(vector)
+    scan_sk, spend_pk, labels = recipient_of(vector)
+    genuine = vector["expected"]["detections"][0]
+    parent_id = next(a["parent_coin_info"] for a in vector["additions"] if a["coin_id"] == genuine["coin_id"])
+
+    # The scan itself needs every spend (the parent is the payer), so only
+    # the lineage lookup is given the block without the parent's spend.
+    real = scanner_module.cat_lineage_holds
+    seen = []
+
+    def lineage_without_parent(detection, coin_spends):
+        seen.append(detection["coin_id"].hex())
+        return real(detection, [cs for cs in coin_spends if bytes(cs.coin.name()).hex() != parent_id])
+
+    monkeypatch.setattr(scanner_module, "fetch_block", lambda height: (spends, additions))
+    monkeypatch.setattr(scanner_module, "cat_lineage_holds", lineage_without_parent)
+    with pytest.raises(RuntimeError, match=f"block 9: the spend of parent {parent_id}"):
+        scanner_module.process_block(9, scan_sk, spend_pk, labels)
+    assert seen == [genuine["coin_id"]]
 
 
 def test_a_counterfeit_cat_output_is_not_made_spendable():

@@ -174,6 +174,18 @@ standard puzzle) contributes no key, no coin ID and no edge in version 0.
   keeps `p`, the bare one-time puzzle hash. A block with no CAT spend has an
   empty wrapper list, and the scan is the XCH-only one.
 
+- **A CAT output is reported only with CAT lineage** ("Accepting a CAT
+  Output"). Anyone can create a coin with puzzle hash `wrap(W, p)`, for
+  example from an XCH coin. `scan_block` returns such a coin as a match (the
+  scan goes on to `k + 1`), and `scanner.cat_lineage_holds` tells whether the
+  spend that created it is a `cat_v2` spend of the same asset. The scripts
+  (`scanner.py`, `scan_coin.py`, `spend_coin.py`, through
+  `scanner.process_block`) make the check against the spends of the block
+  they have fetched, name a coin that fails it on stderr, and do not report
+  it as a payment. A caller of `scan_block` or `scan_block_tweak_points`
+  makes the check itself; `send_payment.owned_from_detection` refuses a
+  detection without lineage.
+
 For each group the scanner tries output indices `k = 0, 1, ...` up to
 `K_max = 2400`. At each index it tries the unlabeled candidate first, then
 the labels in ascending order (label 0, the change label, is always
@@ -336,7 +348,9 @@ Simulator tests). Without them it covers:
   `block_vectors.json`): the file's removals and additions through
   `eligible_spend`, the wrapper list, the edges, the spend groups, the tweak
   points and `scan_block`, the lineage check of a CAT output
-  (`scanner.cat_lineage_holds`), and the generator reproducing the file;
+  (`scanner.cat_lineage_holds`, and `scanner.process_block` and
+  `scanner.detect_coin` leaving a counterfeit out), and the generator
+  reproducing the file;
 - every bullet of the CHIP's "Required Behaviors", plus zero scalars, `K_max`,
   label rules, tweak points and the scripts
   (`tests/test_required_behaviors.py`);
