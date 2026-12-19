@@ -146,7 +146,7 @@ def test_vector_3_labeled_payment():
     r = _sdk_recipient_keys(TEST_MNEMONIC_1)
 
     # SDK label point (m=1).
-    reg = LabelRegistry()
+    reg = LabelRegistry(r["scan_sk"])
     reg.register(r["scan_sk"], 1)
     label_pk = reg.forward(1)
     assert label_pk is not None

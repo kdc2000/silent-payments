@@ -9,7 +9,7 @@ Given the recipient's mnemonic and a coin ID, this program:
    the target coin as an addition (preserving the parent-coin input-hash
    asymmetry), then run sdk_adapter.tweak_data_from_block_spends +
    scan_from_tweaks (scan secret key + spend PUBLIC key). The SDK owns the
-   synthetic-pk extraction and the ECDH, returning a DetectedSpCoin that carries
+   synthetic-pk extraction and the ECDH, returning a DetectedSilentPaymentCoin that carries
    the output index k, the label and the tweak ((t_k + label_scalar) mod r).
 3. Derives the one-time secret key EXPLICITLY from that tweak and the spend
    secret key (sdk_adapter.derive_onetime_sk) — the only step that needs the

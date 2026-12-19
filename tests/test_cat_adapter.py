@@ -79,16 +79,15 @@ def sdk_cat_payment(sim, cat, address: str, amount: int, index: int = 0) -> int:
     clvm = sdk.Clvm()
     spends = sdk.Spends(clvm, puzzle_hash)
     spends.add_cat(cat)
-    spends.with_silent_payment_keys(
-        [sdk.SilentPaymentRegisteredKey(puzzle_hash, wallet_pk)],
-        [sdk.SilentPaymentRegisteredSecretKey(puzzle_hash, wallet_sk)],
-    )
     deltas = spends.apply([
-        sdk.Action.silent_payment_send_asset(
-            sdk.Id.existing(cat.info.asset_id), sdk.SilentPaymentAddress.decode(address), amount
+        sdk.Action.silent_payment_send(
+            sdk.Id.existing(cat.info.asset_id), sdk.SilentPaymentAddress.decode(address), amount, None
         )
     ])
-    _standard_spend_pending(clvm, spends.prepare(deltas, sdk.Relation.AssertConcurrent), wallet_pk)
+    finished = spends.prepare_with_silent_payment_keys(
+        deltas, sdk.Relation.AssertConcurrent, [sdk.SilentPaymentSecretKey(puzzle_hash, wallet_sk)]
+    )
+    _standard_spend_pending(clvm, finished, wallet_pk)
     height = sim.height()
     sim.spend_coins(clvm.coin_spends(), [synthetic_sk])
     return height

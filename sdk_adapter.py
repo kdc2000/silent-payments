@@ -52,6 +52,7 @@ from chia_wallet_sdk import (
     Clvm,
     Coin,
     CoinSpend,                # re-exported for callers/typing
+    ConsensusConstants,       # the network whose rules spend_bundle_cost applies
     Constants,                # the settlement payment puzzle hash (offers)
     Id,                       # the asset of a CAT payment (Id.existing)
     LabelRegistry,            # labeled/change detection registry
@@ -67,8 +68,7 @@ from chia_wallet_sdk import (
     SilentPaymentGroupCoin,            # a group coin for DeriveSettlementOutputs
     SilentPaymentKeys,
     SilentPaymentNetwork,
-    SilentPaymentRegisteredKey,        # per-input RAW pk registration
-    SilentPaymentRegisteredSecretKey,  # per-input RAW sk registration
+    SilentPaymentSecretKey,            # per-input RAW sk, passed to prepare
     SilentPaymentSettlementRecipient,  # a recipient for DeriveSettlementOutputs
     SilentPaymentWrapper,              # the CAT a settled payment is requested in
     SilentPayments,
@@ -435,7 +435,7 @@ def scan_from_tweaks(scan_sk, spend_pk, data, labels, k_max=shared.K_MAX):
     """Scan tweak data for the recipient's coins via the SDK.
 
     Needs the scan SECRET key and the spend PUBLIC key only (CHIP-0057 "Scanning a
-    Spend Group") — it runs on a watch-only device. Each returned ``DetectedSpCoin``
+    Spend Group") — it runs on a watch-only device. Each returned ``DetectedSilentPaymentCoin``
     carries ``k``, ``label`` and ``tweak`` (the combined ``(t_k + label_scalar)
     mod r``), not a spendable key; ``derive_onetime_sk`` turns the tweak into the
     one-time secret key once the spend secret key is at hand.
@@ -454,7 +454,7 @@ def derive_onetime_sk(spend_sk, tweak):
 
     The only step of receiving a silent payment that needs the spend SECRET key
     (CHIP-0057 "Spending"). ``tweak`` is a detection's combined tweak: an SDK
-    ``ScalarField`` (``DetectedSpCoin.tweak``), or its 32-byte / hex form as
+    ``ScalarField`` (``DetectedSilentPaymentCoin.tweak``), or its 32-byte / hex form as
     stored in a ``detections_to_records`` record. The coin is spent with the
     SYNTHETIC key of the result (``build_spend_to_address``).
     """
@@ -472,12 +472,12 @@ def derive_onetime_sk(spend_sk, tweak):
 #
 # Pure data-shuffling around the existing scan primitives — ZERO crypto, ZERO
 # chain I/O. These keep the SDK types (Coin / CoinSpend / LabelRegistry /
-# DetectedSpCoin) behind the chokepoint: the root scripts
+# DetectedSilentPaymentCoin) behind the chokepoint: the root scripts
 # (scan_coin.py / scanner.py) pass plain coinset dicts + hex in and receive
 # plain dicts out, never touching a chia_wallet_sdk type. The SDK owns every
 # grouping/ECDH/derivation decision (tweak_data_from_block_spends /
 # scan_from_tweaks above); these helpers only translate the coinset wire shapes
-# into the SDK's typed inputs and the DetectedSpCoin results back into dicts.
+# into the SDK's typed inputs and the DetectedSilentPaymentCoin results back into dicts.
 # ---------------------------------------------------------------------------
 def _strip(h):
     """Strip a leading ``0x`` from a coinset hex field (no-op on non-str/bare hex).
@@ -579,10 +579,13 @@ def label_registry(scan_sk, label_indices):
     ``label_indices`` (``[]``) to scan for unlabeled and change outputs only — the
     returned registry is ``.is_empty()``.
 
+    The registry is bound to ``scan_sk``: the SDK refuses to register a label
+    with another scan key, or to scan with a registry of another one.
+
     The LabelRegistry SDK type stays behind the chokepoint: the caller passes plain
     int indices and feeds the result straight to ``scan_from_tweaks``.
     """
-    reg = LabelRegistry()
+    reg = LabelRegistry(scan_sk)
     for m in label_indices:
         if m >= 1:
             reg.register(scan_sk, m)
@@ -606,9 +609,9 @@ def wrapper_to_record(wrapper):
 
 
 def detections_to_records(detections, block_height=None):
-    """Normalize SDK ``DetectedSpCoin`` results into plain dicts (no SDK types out).
+    """Normalize SDK ``DetectedSilentPaymentCoin`` results into plain dicts (no SDK types out).
 
-    Maps each ``DetectedSpCoin`` to
+    Maps each ``DetectedSilentPaymentCoin`` to
     ``{"coin_id", "parent_coin_id", "puzzle_hash", "coin_puzzle_hash", "amount",
     "block_height", "k", "label", "tweak", "wrapper"}`` with all bytes fields
     hex-encoded — so scan_coin.py / scanner.py report detections without ever
@@ -625,7 +628,7 @@ def detections_to_records(detections, block_height=None):
     CAT (``wrapper_to_record``). ``puzzle_hash`` is always the BARE one-time
     puzzle hash (the CAT's inner puzzle hash, which a wallet shows as the
     address); ``coin_puzzle_hash`` is the puzzle hash of the coin on chain, read
-    from the SDK's ``DetectedSpCoin.coin()`` (the wrapped one for a CAT, equal to
+    from the SDK's ``DetectedSilentPaymentCoin.coin()`` (the wrapped one for a CAT, equal to
     ``puzzle_hash`` for XCH). No wrapping is computed here.
     """
     return [
@@ -667,9 +670,9 @@ def build_silent_payment_send(
     Inputs may be XCH coins and CAT coins (CHIP-0057 "Extension to CATs"); they
     form ONE spend group across assets (one key sum, one tweak point, one ``k``
     counter), which the SDK binds and derives. ``asset_id`` selects what the
-    recipient is paid in: ``None`` pays XCH (``Action.silent_payment_send``), the
-    32-byte asset id of a CAT pays that CAT
-    (``Action.silent_payment_send_asset``), whose output the SDK layers under
+    recipient is paid in: ``None`` pays XCH (``Action.silent_payment_send`` with
+    ``Id.xch()``), the 32-byte asset id of a CAT pays that CAT (the same action
+    with ``Id.existing(asset_id)``), whose output the SDK layers under
     the CAT puzzle and hints with the one-time puzzle hash. The CAT must be held
     by an input. CAT change goes to the sender's standard CAT at
     ``change_puzzle_hash``.
@@ -712,15 +715,14 @@ def build_silent_payment_send(
         / ``build_signed_spend_bundle``).
 
     Key-role split:
-        register the RAW wallet key with ``with_silent_payment_keys`` — under the
-        SDK's fund-safety guards the facade synthesizes the synthetic key
-        INTERNALLY via ``from_raw`` (= ``derive_synthetic``, default hidden
-        puzzle), so the registered ECDH still runs on the synthetic sender key
-        that matches the recipient's standard puzzle; a runtime guard backstops
-        curry_tree_hash(pk) == coin p2_ph + sk.public_key() == pk before signing.
-        ``from_raw`` is byte-identical to ``derive_synthetic``, so registering the
-        raw key yields the same one-time puzzle hash as the synthetic key does.
-        SEPARATELY, the
+        pass the RAW wallet secret key of each input to
+        ``prepare_with_silent_payment_keys`` (``SilentPaymentSecretKey``) — the
+        SDK synthesizes the synthetic key INTERNALLY (``derive_synthetic``,
+        default hidden puzzle) and derives the public key from it, so the ECDH
+        runs on the synthetic sender key that matches the coin's standard
+        puzzle; a runtime guard refuses a key whose synthetic public key is not
+        the one curried into the coin's puzzle. The SDK does not keep the keys:
+        they are given for this one call. SEPARATELY, the
         standard-spend/signing role still passes the SYNTHETIC pk
         (``wallet_pk.derive_synthetic()``) to ``clvm.standard_spend`` because the
         input coins sit at a synthetic-key p2 puzzle hash, which synthesizes
@@ -750,28 +752,20 @@ def build_silent_payment_send(
             )
         spends.add_cat(cat)
 
-    if asset_id is None:
-        actions = [Action.silent_payment_send(recipient, amount, None)]
-    else:
-        actions = [
-            Action.silent_payment_send_asset(Id.existing(bytes(asset_id)), recipient, amount)
-        ]
+    paid_in = Id.xch() if asset_id is None else Id.existing(bytes(asset_id))
+    actions = [Action.silent_payment_send(paid_in, recipient, amount, None)]
     if fee > 0:
         actions.append(Action.fee(fee))
 
-    # Register every input with its RAW wallet keys: under the SDK's fund-safety
-    # guards the facade `with_silent_payment_keys` takes the RAW wallet key and
-    # synthesizes the synthetic key internally via `SyntheticPublicKey::from_raw` /
-    # `SyntheticSecretKey::from_raw` (= DeriveSynthetic::derive_synthetic, default
-    # hidden puzzle). Passing already-synthetic keys here would double-synthesize.
-    # A finish-time runtime backstop validates curry_tree_hash(registered_pk) ==
-    # the coin's p2_puzzle_hash AND sk.public_key() == registered_pk per
-    # non-ephemeral XCH input before signing, so a mismatched key fails loud
-    # rather than producing an unspendable coin.
-    spends.with_silent_payment_keys(
-        [SilentPaymentRegisteredKey(inp["puzzle_hash"], inp["wallet_pk"]) for inp in inputs],
-        [SilentPaymentRegisteredSecretKey(inp["puzzle_hash"], inp["wallet_sk"]) for inp in inputs],
-    )
+    # The RAW wallet secret key of every input, by its p2 puzzle hash. The SDK
+    # takes them for the prepare call only and synthesizes the synthetic key
+    # itself (derive_synthetic, default hidden puzzle); passing already-synthetic
+    # keys here would double-synthesize. The SDK checks that each key's synthetic
+    # public key is the one curried into the coin's puzzle, so a mismatched key
+    # fails loud rather than producing an unspendable coin.
+    silent_payment_keys = [
+        SilentPaymentSecretKey(inp["puzzle_hash"], inp["wallet_sk"]) for inp in inputs
+    ]
 
     # Bind the inputs: Relation.AssertConcurrent makes every spent coin assert
     # its predecessor (a closed opcode-64 cycle), which is how a scanner
@@ -786,7 +780,9 @@ def build_silent_payment_send(
     # zero-sum error is re-raised with the CHIP-0057 message.
     try:
         deltas = spends.apply(actions)
-        finished = spends.prepare(deltas, Relation.AssertConcurrent)
+        finished = spends.prepare_with_silent_payment_keys(
+            deltas, Relation.AssertConcurrent, silent_payment_keys
+        )
     except ValueError as exc:
         _raise_zero_key_sum(exc)
     except Exception as exc:  # any other SDK error: surface its message as ValueError
@@ -854,7 +850,7 @@ def recipient_one_time_puzzle_hash(coin_spends, change_puzzle_hash):
 # This is the OPPOSITE of
 # ``build_silent_payment_send`` (which DRIVES the ``Spends``/``Action.silent_payment_send``
 # pipeline to CREATE a silent payment). Here we already hold a detected one-time
-# coin (a ``DetectedSpCoin`` from ``scan_from_tweaks``) and its one-time secret
+# coin (a ``DetectedSilentPaymentCoin`` from ``scan_from_tweaks``) and its one-time secret
 # key (``derive_onetime_sk(spend_sk, detection.tweak)``), and spend it with a plain
 # standard spend + a single CREATE_COIN to a known destination puzzle hash — the
 # ``clvm.standard_spend`` + ``clvm.spend_coin`` recipe, NOT ``Spends``/``Action``.
@@ -884,7 +880,7 @@ def build_spend_to_address(onetime_sk, coin, dest_puzzle_hash, amount, fee=0):
             carries only the tweak. Synthesized internally via
             ``derive_synthetic()`` — the curried/signing key is the SYNTHETIC pk,
             never the raw one-time sk.
-        coin: the one-time coin to spend — either a ``DetectedSpCoin``-like object
+        coin: the one-time coin to spend — either a ``DetectedSilentPaymentCoin``-like object
             exposing ``.parent_coin_id`` / ``.puzzle_hash`` / ``.amount``, OR a
             plain ``(parent_id, puzzle_hash, amount)`` tuple. The SDK ``Coin`` is
             built INSIDE this helper (kept behind the chokepoint); its coin id is
@@ -921,7 +917,7 @@ def build_spend_to_address(onetime_sk, coin, dest_puzzle_hash, amount, fee=0):
         )
 
     # Normalize the coin to (parent_id, puzzle_hash, amount) without leaking the
-    # SDK Coin type to the caller — accept a DetectedSpCoin-like object or a tuple.
+    # SDK Coin type to the caller — accept a DetectedSilentPaymentCoin-like object or a tuple.
     if hasattr(coin, "parent_coin_id"):
         parent_id = bytes(coin.parent_coin_id)
         coin_ph = bytes(coin.puzzle_hash)
@@ -1103,8 +1099,8 @@ def build_maker_silent_offer(mnemonic, maker_coin, asset_id, offered, requested,
         requested: CAT mojos requested, above 0.
         wallet_index: keyword-only, the coin's wallet index (default 0).
 
-    Keys: the RAW wallet pk/sk go to ``with_silent_payment_keys`` (the SDK facade
-    synthesizes them for the ECDH); the SYNTHETIC pk is curried into the
+    Keys: the RAW wallet sk goes to ``prepare_with_silent_payment_keys`` (the SDK
+    synthesizes it for the ECDH); the SYNTHETIC pk is curried into the
     standard spend and the SYNTHETIC sk signs.
 
     Returns ``{"offer": "offer1...", "nonce", "maker_coin_id", "asset_id" (hex),
@@ -1134,25 +1130,25 @@ def build_maker_silent_offer(mnemonic, maker_coin, asset_id, offered, requested,
     wallet_pk, wallet_sk, synthetic_sk = wallet_keys(mnemonic, wallet_index)
     change = coin.amount - offered
     nonce = bytes(Offer.nonce([coin.coin_id()]))
-    wrapper = SilentPaymentWrapper(asset_id, None)
     requested_address = keys.unlabeled_address(SilentPaymentNetwork.Testnet)
 
     clvm = Clvm()
     spends = Spends(clvm, maker_ph)
     spends.add_xch(coin)
-    spends.with_silent_payment_keys(
-        [SilentPaymentRegisteredKey(maker_ph, wallet_pk)],          # RAW keys
-        [SilentPaymentRegisteredSecretKey(maker_ph, wallet_sk)],
-    )
+    silent_payment_keys = [SilentPaymentSecretKey(maker_ph, wallet_sk)]  # the RAW key
     # This order puts the CAT payment at k = 0 and the change at k = 1 (label 0).
     actions = [
         Action.send(Id.xch(), Constants.settlement_payment_hash(), offered, None),
-        Action.silent_payment_requested(wrapper, requested_address, requested, nonce),
-        Action.silent_payment_send(keys.change_address(SilentPaymentNetwork.Testnet), change, None),
+        Action.silent_payment_requested(Id.existing(asset_id), requested_address, requested, nonce),
+        Action.silent_payment_send(
+            Id.xch(), keys.change_address(SilentPaymentNetwork.Testnet), change, None
+        ),
     ]
     try:
         deltas = spends.apply(actions)
-        finished = spends.prepare(deltas, Relation.AssertConcurrent)
+        finished = spends.prepare_with_silent_payment_keys(
+            deltas, Relation.AssertConcurrent, silent_payment_keys
+        )
     except ValueError as exc:
         _raise_zero_key_sum(exc)
     except Exception as exc:  # any other SDK error: surface its message as ValueError
@@ -1431,7 +1427,8 @@ def inspect_offer(offer_text) -> dict:
     cat_ids += [bytes(a) for a in asset_info.cat_asset_ids() if bytes(a) not in cat_ids]
     hidden = {}
     for asset in cat_ids:
-        value = asset_info.cat_hidden_puzzle_hash(asset)
+        cat_info = asset_info.cat(asset)
+        value = None if cat_info is None else cat_info.hidden_puzzle_hash
         hidden[asset.hex()] = None if value is None else bytes(value).hex()
 
     coin_spends = []
@@ -1722,8 +1719,11 @@ def wheel_spend_bundle_cost(bundle) -> int:
 
     A node charges slightly more (the block generator's own bytes); the fee uses
     the node-exact cost from ``scripts/node_cost.py``.
+
+    The cost is taken under testnet11's constants with no height, for which the
+    SDK returns the larger of the costs before and after hard fork 2.
     """
-    return int(spend_bundle_cost(bundle.coin_spends))
+    return int(spend_bundle_cost(bundle.coin_spends, ConsensusConstants.testnet11(), None))
 
 
 def check_bundle_in_simulator(bundle, coins) -> None:

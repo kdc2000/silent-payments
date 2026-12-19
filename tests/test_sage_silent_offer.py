@@ -561,29 +561,36 @@ def _resigned_by_another_key(text: str) -> str:
 def test_preflight_binds_the_offer_to_the_maker_key():
     """The maker spend's puzzle reveal must hash to the maker coin's puzzle hash
     and be the standard puzzle of the maker's own synthetic key, every AGG_SIG_ME
-    must name that key, and the signature is verified under it: an offer whose
-    maker spend is re-signed by another wallet over the same conditions passes
-    every settlement check yet fails those four."""
+    must name that key, and the signature is verified under it. An offer whose
+    maker spend is re-signed by another wallet over the same conditions is
+    refused where it is parsed: its puzzle reveal does not hash to the maker
+    coin's puzzle hash, which the SDK's offer parse checks, so pre-flight fails
+    at its first check and passes none."""
     built = _built()["offer"]
     assert all(_checks(built)[name] for name in MAKER_BINDING_CHECKS)
 
-    checks = _checks(_resigned_by_another_key(built))
-    for name in MAKER_BINDING_CHECKS:
-        assert checks[name] is False, name
-    others = {name: ok for name, ok in checks.items() if name not in MAKER_BINDING_CHECKS}
-    assert others and all(others.values()), others  # the file is consistent with itself
+    checks = sdk_adapter.check_maker_offer(
+        _resigned_by_another_key(built), RECIPIENT, _maker_coin(), ASSET, OFFERED, REQUESTED
+    )
+    assert [c["name"] for c in checks] == ["offer text decodes as an SDK offer"]
+    assert checks[0]["ok"] is False
+    assert "puzzle hash mismatch" in checks[0]["detail"]
 
 
 def _with_maker_conditions(text: str, coin: dict, conditions) -> str:
-    """The offer text with the maker coin's spend replaced by a puzzle that
-    returns ``conditions(clvm)`` (a list of condition Programs) as they are, with
-    the original signature: a malformed offer that still decodes and parses."""
+    """The offer text with the maker coin's standard spend given a delegated
+    puzzle that returns ``conditions(clvm)`` (a list of condition Programs) as
+    they are, with the original signature: a malformed offer that still decodes
+    and parses. The puzzle reveal is left as it is, because the SDK's offer
+    parse refuses a spend whose reveal does not hash to its coin's puzzle hash."""
     bundle = sdk.decode_offer(text)
     maker_id = bytes(_maker_coin_id(coin))
     clvm = sdk.Clvm()
-    puzzle = clvm.pair(clvm.int(1), clvm.list(conditions(clvm)))
+    delegated_puzzle = clvm.pair(clvm.int(1), clvm.list(conditions(clvm)))
+    # The standard puzzle's solution: (original_public_key delegated_puzzle solution).
+    solution = clvm.list([clvm.nil(), delegated_puzzle, clvm.nil()])
     spends = [
-        sdk.CoinSpend(cs.coin, bytes(puzzle.serialize()), bytes(clvm.nil().serialize()))
+        sdk.CoinSpend(cs.coin, bytes(cs.puzzle_reveal), bytes(solution.serialize()))
         if bytes(cs.coin.coin_id()) == maker_id else cs
         for cs in bundle.coin_spends
     ]
